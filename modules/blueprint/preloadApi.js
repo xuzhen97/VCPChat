@@ -87,5 +87,6 @@ module.exports = {
         blueprintEmbedSync: invoke('blueprint:embed-sync', 'payload').roles('utility'),
         blueprintEmbedReady: invoke('blueprint:embed-ready').roles('chat'),
         onBlueprintEmbedSwitchTopic: on('blueprint:embed-switch-topic').roles('chat'),
+        onBlueprintEmbedStreamEvent: on('blueprint:embed-stream-event').roles('chat'),
     },
 };
