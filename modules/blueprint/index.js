@@ -366,9 +366,13 @@ function register(host) {
     const offFullResponseHook = host.hooks?.on?.('chat:full-response', (messageId, context, response) => (
         nodeRunner.onFullResponse(messageId, context, response)
     ));
-    const offHistoryWrittenHook = host.hooks?.on?.('chat:history-written', (written) => (
-        nodeRunner.onHistoryWritten(written)
-    ));
+    const offHistoryWrittenHook = host.hooks?.on?.('chat:history-written', (written) => {
+        nodeRunner.onHistoryWritten(written);
+        if (embedChatReady && embedChatView && !embedChatView.webContents.isDestroyed() && pendingEmbedScope
+            && written?.itemId === pendingEmbedScope.agentId && written?.topicId === pendingEmbedScope.topicId) {
+            embedChatView.webContents.send(EMBED_SWITCH_TOPIC, { ...pendingEmbedScope, refresh: true });
+        }
+    });
 
     const registeredChannels = [];
     const handleChannel = (channel, fn) => {

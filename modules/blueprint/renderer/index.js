@@ -17,7 +17,7 @@ export function install(context = {}) {
         }
         if (!window.__blueprintEmbedListenerInstalled && typeof chatAPI?.onBlueprintEmbedSwitchTopic === 'function') {
             window.__blueprintEmbedListenerInstalled = true;
-            chatAPI.onBlueprintEmbedSwitchTopic(async ({ agentId, topicId } = {}) => {
+            chatAPI.onBlueprintEmbedSwitchTopic(async ({ agentId, topicId, refresh = false } = {}) => {
                 if (!agentId || !topicId) return;
                 try {
                     if (refs?.currentSelectedItem?.get?.()?.id !== agentId) {
@@ -27,6 +27,8 @@ export function install(context = {}) {
                     }
                     if (refs?.currentTopicId?.get?.() !== topicId) {
                         await chatManager?.selectTopic?.(topicId);
+                    } else if (refresh) {
+                        await chatManager?.syncHistoryFromFile?.(agentId, 'agent', topicId);
                     }
                 } catch (error) {
                     console.warn('[BlueprintEmbed] switch topic failed:', error?.message || error);
