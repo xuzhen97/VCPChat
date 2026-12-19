@@ -408,6 +408,7 @@ body {
 /* ---------- 视图 1：工作区与工作选择台 ---------- */
 .bp-home {
     flex: 1;
+    min-height: 0;
     overflow: auto;
     display: flex;
     align-items: flex-start;
@@ -419,13 +420,14 @@ body {
     width: 100%;
     max-width: 1040px;
     display: grid;
-    grid-template-columns: 1.15fr 0.85fr;
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
     border: 1px solid var(--bp-line-strong);
     background: var(--bp-surface);
     box-shadow: var(--bp-shadow);
 }
 
 .bp-home-col {
+    min-width: 0;
     padding: 24px 26px;
     display: flex;
     flex-direction: column;
@@ -437,6 +439,21 @@ body {
     background: var(--bp-surface-elev);
 }
 
+@media (max-width: 860px) {
+    .bp-home {
+        padding: 20px 16px;
+    }
+
+    .bp-home-sheet {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .bp-home-form-col {
+        border-left: 0;
+        border-top: 1px solid var(--bp-line);
+    }
+}
+
 .bp-sheet-head {
     display: flex;
     align-items: flex-start;
@@ -444,6 +461,15 @@ body {
     gap: 12px;
     padding-bottom: 12px;
     border-bottom: 1px solid var(--bp-line);
+}
+
+.bp-sheet-head > div {
+    min-width: 0;
+    flex: 1;
+}
+
+.bp-sheet-head > .bp-cmd-btn {
+    flex-shrink: 0;
 }
 
 .bp-sheet-head h1,
@@ -461,6 +487,7 @@ body {
 }
 
 .bp-list-block {
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -468,7 +495,10 @@ body {
 
 .bp-list-head {
     display: flex;
+    align-items: center;
     justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
     font-size: 11px;
     font-weight: 600;
     color: var(--bp-ink-2);
@@ -483,10 +513,17 @@ body {
     display: flex;
     flex-direction: column;
     gap: 6px;
+    max-height: 220px;
+    overflow-y: auto;
+}
+
+.bp-card-list > li {
+    min-width: 0;
 }
 
 .bp-work-row {
     width: 100%;
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 3px;
@@ -511,12 +548,20 @@ body {
 
 .bp-work-row strong {
     font-size: 13px;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .bp-work-row span {
     font-size: 11px;
     color: var(--bp-ink-2);
     font-family: var(--bp-font-mono);
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .bp-empty-hint {
@@ -3055,9 +3100,22 @@ body[data-bp-skin="paper"] .bp-chip-pack {
     display: flex;
     align-items: center;
     gap: 6px;
+    min-width: 0;
     font-size: 12px;
     font-weight: 700;
     color: var(--bp-ink);
+}
+
+.bp-tpl-home-title > span:first-child {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.bp-tpl-home-title > .bp-pack-badge,
+.bp-tpl-home-title > .bp-ext-model-hint {
+    flex-shrink: 0;
 }
 
 .bp-tpl-home-meta {
@@ -3094,6 +3152,17 @@ body[data-bp-skin="paper"] .bp-chip-pack {
     color: var(--bp-ink-2);
 }
 
+.bp-tpl-preview-head > strong {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.bp-tpl-preview-head > .bp-cmd-btn {
+    flex-shrink: 0;
+}
+
 .bp-tpl-preview-tree {
     display: flex;
     flex-direction: column;
@@ -3105,10 +3174,11 @@ body[data-bp-skin="paper"] .bp-chip-pack {
 }
 
 .bp-tpl-tree-row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
+    display: block;
+    min-width: 0;
     padding: 2px 4px;
+    line-height: 1.45;
+    word-break: break-word;
 }
 
 .bp-tpl-dialog {
