@@ -108,6 +108,7 @@ const MARK_TOPIC_READ = 'blueprint:mark-topic-read';
 const EMBED_SYNC = 'blueprint:embed-sync';
 const EMBED_READY = 'blueprint:embed-ready';
 const EMBED_SWITCH_TOPIC = 'blueprint:embed-switch-topic';
+const EMBED_STREAM_EVENT = 'blueprint:embed-stream-event';
 const EVENT_CHANNEL = 'blueprint:event';
 
 const WINDOW_FILE = path.join(__dirname, 'renderer', 'window.html');
@@ -357,12 +358,22 @@ function register(host) {
     const offModelConfigHook = host.hooks?.on?.('chat:request-model-config', (modelConfig, context) => (
         promptInjector.handleRequestModelConfig(modelConfig, context)
     ));
-    const offStartHook = host.hooks?.on?.('chat:request-start', (messageId, context) => (
-        nodeRunner.onRequestStart(messageId, context)
-    ));
-    const offStreamHook = host.hooks?.on?.('chat:stream-payload', (payload) => (
-        nodeRunner.onStreamPayload(payload)
-    ));
+    const forwardEmbedStream = (payload) => {
+        if (!embedChatReady || !embedChatView || embedChatView.webContents.isDestroyed() || !pendingEmbedScope) return;
+        const ctx = payload?.context || {};
+        const agentId = ctx.agentId || payload?.agentId || '';
+        const topicId = ctx.topicId || payload?.topicId || '';
+        if (agentId !== pendingEmbedScope.agentId || topicId !== pendingEmbedScope.topicId) return;
+        embedChatView.webContents.send(EMBED_STREAM_EVENT, payload);
+    };
+    const offStartHook = host.hooks?.on?.('chat:request-start', (messageId, context) => {
+        nodeRunner.onRequestStart(messageId, context);
+        forwardEmbedStream({ type: 'start', messageId, context });
+    });
+    const offStreamHook = host.hooks?.on?.('chat:stream-payload', (payload) => {
+        nodeRunner.onStreamPayload(payload);
+        forwardEmbedStream(payload);
+    });
     const offFullResponseHook = host.hooks?.on?.('chat:full-response', (messageId, context, response) => (
         nodeRunner.onFullResponse(messageId, context, response)
     ));

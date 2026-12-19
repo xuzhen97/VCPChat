@@ -8,7 +8,7 @@ const ICON = '<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" vie
 
 export function install(context = {}) {
     const chatAPI = context.chatAPI || window.chatAPI || null;
-    const { refs, itemListManager, chatManager } = context;
+    const { refs, itemListManager, chatManager, messageRenderer } = context;
     const isEmbed = typeof window !== 'undefined'
         && new URLSearchParams(window.location?.search || '').get('embed') === 'blueprint';
     if (isEmbed) {
@@ -34,6 +34,59 @@ export function install(context = {}) {
                     console.warn('[BlueprintEmbed] switch topic failed:', error?.message || error);
                 }
             });
+            if (typeof chatAPI?.onBlueprintEmbedStreamEvent === 'function' && messageRenderer) {
+                const mirroredIds = new Set();
+                const handleMirroredStream = async (payload = {}) => {
+                    const messageId = String(payload?.messageId || '').trim();
+                    if (!messageId) return;
+                    const ctx = payload?.context || {};
+                    const selected = refs?.currentSelectedItem?.get?.();
+                    const curTopic = refs?.currentTopicId?.get?.();
+                    if (!selected?.id || !curTopic || ctx.agentId !== selected.id || ctx.topicId !== curTopic) return;
+                    const contextObj = {
+                        agentId: ctx.agentId || selected.id,
+                        agentName: ctx.agentName || selected.name || selected.id,
+                        topicId: ctx.topicId || curTopic,
+                        itemType: 'agent',
+                        avatarUrl: ctx.avatarUrl !== undefined ? ctx.avatarUrl : selected.avatarUrl,
+                        avatarColor: ctx.avatarColor !== undefined ? ctx.avatarColor : selected.config?.avatarCalculatedColor,
+                    };
+                    if (payload.type === 'start') {
+                        if (mirroredIds.has(messageId)) return;
+                        mirroredIds.add(messageId);
+                        const placeholder = {
+                            id: messageId,
+                            role: 'assistant',
+                            name: contextObj.agentName,
+                            agentId: contextObj.agentId,
+                            avatarUrl: contextObj.avatarUrl,
+                            avatarColor: contextObj.avatarColor,
+                            content: '',
+                            timestamp: Date.now(),
+                            isThinking: true,
+                            context: contextObj,
+                        };
+                        const el = await messageRenderer.renderMessage?.(placeholder, false, true);
+                        await messageRenderer.startStreamingMessage?.(placeholder, el);
+                        window.updateSendButtonState?.();
+                        return;
+                    }
+                    if (payload.type === 'data' && payload.chunk) {
+                        if (!mirroredIds.has(messageId)) {
+                            await handleMirroredStream({ type: 'start', messageId, context: contextObj });
+                        }
+                        messageRenderer.appendStreamChunk?.(messageId, payload.chunk, contextObj);
+                        return;
+                    }
+                    if (payload.type === 'end' || payload.type === 'error') {
+                        const finishReason = payload.type === 'error' ? 'error' : (payload.aborted ? 'aborted' : (payload.finishReason || 'completed'));
+                        await messageRenderer.projectStreamTerminal?.(messageId, finishReason, contextObj);
+                        mirroredIds.delete(messageId);
+                        window.updateSendButtonState?.();
+                    }
+                };
+                chatAPI.onBlueprintEmbedStreamEvent((payload) => { void handleMirroredStream(payload); });
+            }
             chatAPI.blueprintEmbedReady?.().catch?.(() => {});
         }
         return;
