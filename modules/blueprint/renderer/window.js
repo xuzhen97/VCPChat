@@ -3304,6 +3304,10 @@ async function openNodeDrawer({ forceReload = false } = {}) {
     }
 
     const agentObj = cachedAgents.find((a) => a.id === node.agentId) || { id: node.agentId, name: node.agentName };
+    // chatHost 的 container 就是 listEl：禁止用 innerHTML 绕过 renderer 清 DOM，否则
+    // messageDomCache / 流式投影 / 离屏观察者会持有悬空引用，重渲染与流式补建交错后留下重复气泡。
+    if (chatHost?.clear) chatHost.clear();
+    else listEl.replaceChildren();
     listEl.innerHTML = '<p class="bp-empty-hint">正在读取 VCPChat 话题历史…</p>';
     const [host, res] = await Promise.all([
         ensureChatHost().catch(() => null),
@@ -3332,6 +3336,7 @@ async function openNodeDrawer({ forceReload = false } = {}) {
         return;
     }
     await host?.renderMessages?.(messages);
+    listEl.querySelectorAll('.bp-empty-hint, .bp-feedback').forEach((el) => el.remove());
     renderControlSpeakerFilter(node, messages, host);
 }
 

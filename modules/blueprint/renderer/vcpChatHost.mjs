@@ -777,7 +777,22 @@ export async function createBlueprintChatHost({
             : [];
         historyRef.set(normalized);
         await renderer.renderHistory(normalized, { scrollToBottom: true });
+        sweepOrphanBubbles(normalized);
         decorateContainerMessages(normalized);
+    }
+
+    /**
+     * 全量重渲染后移除不属于本次历史的气泡。renderHistory 只按 id 复用已有节点、从不清除多余节点，
+     * 被中断流遗留的“思考中…”占位或 id 已更换的旧回复会一直挂在容器里，看起来就像一条回复了两条。
+     * 活跃流式投影的节点除外——它们尚未落入历史，仍由流式管线持有。
+     */
+    function sweepOrphanBubbles(messages = []) {
+        const ids = new Set(messages.map((msg) => msg?.id).filter(Boolean));
+        for (const el of [...container.querySelectorAll('.message-item[data-message-id]')]) {
+            const id = el.dataset.messageId || '';
+            if (ids.has(id) || streamProjection?.isMessageActive?.(id)) continue;
+            el.remove();
+        }
     }
 
     async function appendMessage(message) {
@@ -821,8 +836,14 @@ export async function createBlueprintChatHost({
                 isThinking: true,
                 context,
             };
-            const el = await appendMessage(placeholder);
-            await renderer.startStreamingMessage(placeholder, el);
+            try {
+                const el = await appendMessage(placeholder);
+                await renderer.startStreamingMessage(placeholder, el);
+            } finally {
+                // 初始化未真正挂上投影（渲染会话失效 / 抛错）时回滚标记，让后续 chunk 走“补 start”重试；
+                // 否则流被记为已启动却从未接管 DOM，chunk 全部静默丢弃，占位永远停在“思考中…”。
+                if (!streamProjection?.isMessageActive?.(messageId)) startedStreamIds.delete(messageId);
+            }
             updateSendButtonState();
             return;
         }

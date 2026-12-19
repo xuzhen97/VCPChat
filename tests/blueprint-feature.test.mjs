@@ -977,3 +977,82 @@ test('vcpChatHost 流式 chunk 逐帧上屏：data 事件即时增长 DOM 文本
         globalThis.morphdom = saved.morphdom;
     }
 });
+
+
+test('createBlueprintChatHost.renderMessages 清理不属于历史的孤儿气泡，且不误删活跃流式节点', async () => {
+    const dom = new JSDOM(
+        '<!doctype html><html><body><div class="chat-messages-container" id="chat"></div></body></html>',
+        { url: 'file:///D:/VCPHub/VCPChat/modules/blueprint/renderer/window.html', pretendToBeVisual: true }
+    );
+    const saved = {
+        window: globalThis.window, document: globalThis.document, Node: globalThis.Node,
+        NodeFilter: globalThis.NodeFilter, HTMLElement: globalThis.HTMLElement,
+        MutationObserver: globalThis.MutationObserver, marked: globalThis.marked, morphdom: globalThis.morphdom,
+    };
+    class DummyIntersectionObserver { observe() {} unobserve() {} disconnect() {} }
+    dom.window.IntersectionObserver = DummyIntersectionObserver;
+    globalThis.window = dom.window;
+    globalThis.document = dom.window.document;
+    globalThis.Node = dom.window.Node;
+    globalThis.NodeFilter = dom.window.NodeFilter;
+    globalThis.HTMLElement = dom.window.HTMLElement;
+    globalThis.MutationObserver = dom.window.MutationObserver;
+    globalThis.IntersectionObserver = DummyIntersectionObserver;
+    globalThis.marked = marked;
+    globalThis.morphdom = morphdom;
+
+    const flushFrames = async (rounds = 6) => {
+        for (let i = 0; i < rounds; i += 1) {
+            await new Promise((resolve) => dom.window.requestAnimationFrame(() => resolve()));
+        }
+    };
+    const bubbleIds = () => [...dom.window.document.querySelectorAll('#chat .message-item[data-message-id]')]
+        .map((el) => el.dataset.messageId);
+
+    try {
+        const container = dom.window.document.getElementById('chat');
+        const host = await createBlueprintChatHost({
+            container,
+            rawApi: { async getEmoticonLibrary() { return []; } },
+        });
+        host.setScope({ agent: { id: 'agent_1', name: '主美' }, topicId: 'topic_1' });
+        const streamContext = { agentId: 'agent_1', agentName: '主美', topicId: 'topic_1', itemType: 'agent' };
+        const userMsg = { id: 'u1', role: 'user', name: '主人', content: 'hi', timestamp: 1000 };
+        const finalMsg = { id: 'm1', role: 'assistant', name: '主美', content: '正式回复', timestamp: 2000, isThinking: false };
+
+        // 第一轮正常流式收尾
+        await host.handleStreamEvent({ type: 'start', messageId: 'm1', context: streamContext });
+        await host.handleStreamEvent({
+            type: 'data', messageId: 'm1', chunk: { choices: [{ delta: { content: '正式回复' } }] }, context: streamContext,
+        });
+        await host.handleStreamEvent({ type: 'end', messageId: 'm1', context: streamContext });
+        await flushFrames();
+
+        // 模拟被中断流遗留的“思考中…”占位（id 不在落盘历史里）
+        await host.appendMessage({
+            id: 'orphan_stale', role: 'assistant', name: '主美', content: '', timestamp: 1500, isThinking: true,
+        });
+        assert.deepEqual(bubbleIds(), ['m1', 'orphan_stale'], '前置：容器里应同时存在正式回复与孤儿占位');
+
+        // turn-persisted 触发全量重渲染：孤儿必须被清掉，正式回复保留且唯一
+        await host.renderMessages([userMsg, finalMsg]);
+        await flushFrames();
+        assert.deepEqual(bubbleIds(), ['u1', 'm1'], '全量重渲染后不应残留不属于历史的气泡');
+
+        // 活跃流式节点尚未落入历史，重渲染不得误删
+        await host.handleStreamEvent({ type: 'start', messageId: 'm2', context: streamContext });
+        await flushFrames();
+        assert.ok(bubbleIds().includes('m2'), '前置：第二轮流式占位应已挂载');
+        await host.renderMessages([userMsg, finalMsg]);
+        await flushFrames();
+        assert.ok(bubbleIds().includes('m2'), '活跃流式节点不应被孤儿清扫误删');
+        await host.handleStreamEvent({ type: 'end', messageId: 'm2', context: streamContext });
+        await flushFrames();
+    } finally {
+        for (const [k, v] of Object.entries(saved)) {
+            if (v === undefined) delete globalThis[k];
+            else globalThis[k] = v;
+        }
+        dom.window.close();
+    }
+});
