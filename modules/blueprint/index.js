@@ -308,6 +308,7 @@ function register(host) {
         interruptTopic: interruptTopicFn,
         getHistoryQueue,
         getAgentConfigManager,
+        preferNativeModelOverride: Boolean(host.hooks?.on),
         onTriggerFlowlock: (agentId, topicId) => triggerMainFlowlock('flowlock-recover', { agentId, topicId }),
         onStopFlowlock: (agentId) => triggerMainFlowlock('flowlock-stop', { agentId }),
         readSettings: host.readSettings,
@@ -345,6 +346,9 @@ function register(host) {
     globalThis[BLUEPRINT_CONTROLLER_BRIDGE_SYMBOL] = controllerBridge;
     const offPromptHook = host.hooks?.on?.('chat:request-messages', (messages, context) => (
         promptInjector.handleRequestMessages(messages, context)
+    ));
+    const offModelConfigHook = host.hooks?.on?.('chat:request-model-config', (modelConfig, context) => (
+        promptInjector.handleRequestModelConfig(modelConfig, context)
     ));
     const offStartHook = host.hooks?.on?.('chat:request-start', (messageId, context) => (
         nodeRunner.onRequestStart(messageId, context)
@@ -1639,6 +1643,7 @@ function register(host) {
     return {
         dispose() {
             if (typeof offPromptHook === 'function') offPromptHook();
+            if (typeof offModelConfigHook === 'function') offModelConfigHook();
             if (typeof offStartHook === 'function') offStartHook();
             if (typeof offStreamHook === 'function') offStreamHook();
             if (typeof offFullResponseHook === 'function') offFullResponseHook();

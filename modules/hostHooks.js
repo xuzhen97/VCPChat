@@ -14,6 +14,7 @@
 const HOOKS = Object.freeze({
     // 单聊请求（不含群聊）
     'chat:request-messages': 'pipe', // (messages, context) → messages，发出前追加系统提示等
+    'chat:request-model-config': 'pipe', // (modelConfig, context) → modelConfig，发出前按话题覆写模型等
     'chat:request-start': 'emit', // (messageId, context)
     'chat:stream-payload': 'emit', // (payload) 流式事件；用户中止时收尾为 { type: 'end', aborted: true }
     'chat:full-response': 'emit', // (messageId, context, response) 非流式回复
