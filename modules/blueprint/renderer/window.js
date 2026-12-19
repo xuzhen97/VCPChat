@@ -63,6 +63,16 @@ function ensureChatHost() {
         rawApi: api,
         onToast: toast,
         onStartSend: (text) => { void triggerStartNode(selectedNodeId, text); },
+        composer: {
+            button: $('bp-node-start'),
+            card: document.querySelector('.bp-vcp-composer-box'),
+            input: $('bp-node-prompt'),
+            onInterrupt: async () => {
+                if (!selectedNodeId) return { success: false, error: '未选中节点' };
+                await triggerPauseNode(selectedNodeId);
+                return { success: true };
+            },
+        },
         onLinkClick: ({ href, rawHref }) => {
             const resolved = resolveWorkspaceRelPathFromLink({
                 href,
@@ -1550,6 +1560,12 @@ function populateDrawerModelSelect(node) {
 function updateComposerSendButton(node) {
     const btn = $('bp-node-start');
     if (!btn) return;
+    // chatHost 就绪时以流式投影状态机为准（与主程序对话框状态模型一致），
+    // 节点任务状态只作为 chatHost 未就绪时的兑底显示。
+    if (chatHost?.updateSendButtonState) {
+        chatHost.updateSendButtonState();
+        return;
+    }
     const isRunning = node?.status === 'running' || node?.status === 'queued';
     btn.dataset.mode = isRunning ? 'stop' : 'send';
     btn.title = isRunning ? '点击停止当前任务' : '发送 / 启动（Enter）';
@@ -4443,14 +4459,7 @@ function wireActions() {
         setFeedback($('bp-studio-feedback'), nextModel ? `已切换节点模型为 ${nextModel}` : '已切回跟随 Agent 默认模型', 'ok');
     });
 
-    $('bp-node-run-form')?.addEventListener('submit', async (event) => {
-        event.preventDefault();
-        if (!selectedNodeId || !activeWork) return;
-        const current = activeWork.nodes?.find((n) => n.id === selectedNodeId);
-        if (current?.status === 'running' || current?.status === 'queued') {
-            await triggerPauseNode(selectedNodeId);
-            return;
-        }
+    async function submitNodePrompt() {
         const input = $('bp-node-prompt');
         const text = input?.value?.trim() || '';
         const attachmentsPayload = attachmentCtrl?.toMessageAttachments?.() || [];
@@ -4464,6 +4473,19 @@ function wireActions() {
             if (input && text) input.value = text;
             attachmentCtrl?.restore?.(takenFiles);
         }
+    }
+
+    $('bp-node-run-form')?.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        if (!selectedNodeId || !activeWork) return;
+        // 点击行为由状态机当前模式决定（与主程序 handleAction 同构）：
+        // interrupt → 中止当前回复；send / queue-send → 发送（后端 admission 排队）。
+        const host = chatHost || await ensureChatHost().catch(() => null);
+        if (host?.handleComposerAction) {
+            await host.handleComposerAction({ onSend: () => submitNodePrompt() });
+            return;
+        }
+        await submitNodePrompt();
     });
 
     $('bp-node-prompt')?.addEventListener('input', (event) => {
