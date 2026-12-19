@@ -227,7 +227,8 @@ function register(host) {
     let blueprintWindow = null;
     let embedChatView = null;
     let embedChatReady = false;
-    let pendingEmbedScope = null; // { agentId, topicId }
+    let pendingEmbedScope = null;
+    let unregisterEmbedAdmissionSender = null; // { agentId, topicId }
     let activeWorkRef = null; // { workspacePath, workId }
     const MODELS_CACHE_TTL_MS = 60 * 1000;
     let modelsCache = { url: '', models: [], fetchedAt: 0 };
@@ -439,6 +440,10 @@ function register(host) {
         embedChatView = null;
         embedChatReady = false;
         pendingEmbedScope = null;
+        if (typeof unregisterEmbedAdmissionSender === 'function') {
+            try { unregisterEmbedAdmissionSender(); } catch { /* ignore */ }
+            unregisterEmbedAdmissionSender = null;
+        }
         if (!view) return;
         try {
             if (blueprintWindow && !blueprintWindow.isDestroyed()) {
@@ -465,6 +470,9 @@ function register(host) {
         });
         embedChatView = view;
         embedChatReady = false;
+        unregisterEmbedAdmissionSender = typeof host.registerAdmissionSender === 'function'
+            ? host.registerAdmissionSender(view.webContents)
+            : null;
         blueprintWindow.contentView.addChildView(view);
         view.setVisible?.(false);
         view.setBounds({ x: 0, y: 0, width: 0, height: 0 });
