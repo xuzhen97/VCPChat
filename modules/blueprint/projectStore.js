@@ -108,11 +108,33 @@ const ARTIFACT_STATUSES = new Set(['draft', 'approved', 'stale']);
 const CRITICAL_ARTIFACT_KINDS = new Set(['style-contract', 'model-manifest', 'scene-manifest']);
 const NOTE_STATUSES = new Set(['pending', 'awaiting_reply', 'sent', 'replied', 'error']);
 const NOTE_MAX_CHARS = 2000;
-const INBOX_KINDS = new Set(['question', 'artifact_approval']);
+const INBOX_KINDS = new Set(['question', 'artifact_approval', 'completion_review']);
 const INBOX_STATUSES = new Set(['pending', 'answered', 'approved', 'rejected']);
 const PROPOSAL_STATUSES = new Set(['pending', 'applied', 'dismissed']);
 const NODE_TYPES = new Set(['internal', 'external']);
-const NODE_STATUSES = new Set(['idle', 'queued', 'running', 'paused', 'stopped', 'done', 'error', 'waiting_user', 'waiting_reply', 'blocked']);
+const NODE_STATUSES = new Set(['idle', 'running', 'waiting', 'error', 'done']);
+
+/** 将历史/外部传入的节点状态归一为 5 态（idle/running/waiting/error/done）。 */
+function normalizeNodeStatus(rawStatus, { hasPending = false } = {}) {
+    const clean = typeof rawStatus === 'string' ? rawStatus.trim() : '';
+    if (NODE_STATUSES.has(clean)) return clean;
+    if (clean === 'queued') return 'running';
+    if (clean === 'waiting_user') return 'waiting';
+    if (clean === 'waiting_reply') return hasPending ? 'waiting' : 'idle';
+    if (clean === 'paused' || clean === 'stopped' || clean === 'blocked') return 'idle';
+    return 'idle';
+}
+
+/** 判断节点是否存在待用户处理的收件箱条目或分工提案。 */
+function hasPendingUserAction(work, nodeId) {
+    if (!work || !nodeId) return false;
+    const hasPendingInbox = Array.isArray(work.inbox)
+        && work.inbox.some((item) => item && item.nodeId === nodeId && item.status === 'pending');
+    if (hasPendingInbox) return true;
+    const hasPendingProposal = Array.isArray(work.proposals)
+        && work.proposals.some((p) => p && p.sourceNodeId === nodeId && p.status === 'pending');
+    return hasPendingProposal;
+}
 const EXTERNAL_ADAPTERS = new Set(['agy', 'minimax-code']);
 const EXTERNAL_ADAPTER_ALIASES = Object.freeze({
     agy: 'agy',
@@ -289,6 +311,8 @@ function normalizeWorkState(raw, resolvedWorkspacePath) {
         node.external = isExternal ? normalizeExternalConfig(node.external) : null;
         node.executor = isExternal ? node.external.adapter : 'vcp';
         node.status = typeof node.status === 'string' && node.status.trim() ? node.status.trim() : 'idle';
+        node.completionSummary = typeof node.completionSummary === 'string' ? node.completionSummary.trim() : '';
+        node.completedAt = Number.isFinite(node.completedAt) ? node.completedAt : null;
         node.isolation = normalizeIsolationConfig(node.isolation);
         node.flowlock = isExternal ? normalizeFlowlockConfig({ enabled: false }) : normalizeFlowlockConfig(node.flowlock);
         node.masterId = typeof node.masterId === 'string' ? node.masterId.trim() : '';
@@ -443,6 +467,12 @@ function normalizeWorkState(raw, resolvedWorkspacePath) {
             updatedAt: Number.isFinite(p.updatedAt) ? p.updatedAt : now,
             appliedAt: Number.isFinite(p.appliedAt) ? p.appliedAt : null,
         }));
+
+    for (const node of nodes) {
+        const hasPending = inbox.some((item) => item.nodeId === node.id && item.status === 'pending')
+            || proposals.some((p) => p.sourceNodeId === node.id && p.status === 'pending');
+        node.status = normalizeNodeStatus(node.status, { hasPending });
+    }
 
     return {
         ...raw,
@@ -1257,6 +1287,9 @@ async function updateNodeState({
     const now = Date.now();
     const nextNodes = current.nodes.map((item) => {
         if (!item || item.id !== nodeId) return item;
+        const hasPending = hasPendingUserAction(current, nodeId);
+        const rawNextStatus = Object.prototype.hasOwnProperty.call(patch, 'status') ? patch.status : item.status;
+        const nextStatus = normalizeNodeStatus(rawNextStatus, { hasPending });
         const nextExternal = Object.prototype.hasOwnProperty.call(patch, 'external')
             ? (patch.external && typeof patch.external === 'object'
                 ? normalizeExternalConfig({ ...(item.external || {}), ...patch.external })
@@ -1282,6 +1315,7 @@ async function updateNodeState({
         updatedNode = {
             ...item,
             ...patch,
+            status: nextStatus,
             external: nextExternal,
             isolation: nextIsolation,
             flowlock: nextFlowlock,
@@ -2316,6 +2350,83 @@ async function dismissNodeProposal({
     };
 }
 
+/** 将节点标记为已完成（done），写入结项回执并将名下草案制品自动升级为定稿（approved）。 */
+async function completeNode({
+    workspacePath,
+    workId,
+    nodeId,
+    summary = '',
+    appDataRoot = null,
+} = {}) {
+    const current = await readWorkState(workspacePath, workId);
+    const targetNode = resolveNodeRef(current.nodes, nodeId);
+    if (!targetNode) throw new Error(`未找到节点: ${nodeId}`);
+    const now = Date.now();
+    const cleanSummary = typeof summary === 'string' && summary.trim()
+        ? summary.trim()
+        : (targetNode.completionSummary || '');
+    const approvedArtifactIds = [];
+    const nextArtifacts = (current.artifacts || []).map((art) => {
+        if (!art || art.ownerNodeId !== targetNode.id) return art;
+        if (art.status === 'draft') {
+            approvedArtifactIds.push(art.id);
+            return { ...art, status: 'approved', updatedAt: now };
+        }
+        return art;
+    });
+    const nextInbox = (current.inbox || []).map((item) => {
+        if (!item || item.nodeId !== targetNode.id || item.status !== 'pending') return item;
+        if (item.kind === 'completion_review') {
+            return { ...item, status: 'approved', resolvedAt: now, updatedAt: now };
+        }
+        return item;
+    });
+    const nextNodes = current.nodes.map((item) => {
+        if (!item || item.id !== targetNode.id) return item;
+        return {
+            ...item,
+            status: 'done',
+            lastError: null,
+            completionSummary: cleanSummary,
+            completedAt: now,
+            updatedAt: now,
+        };
+    });
+    const saved = await writeWorkState(current.workspace.path, current.id, {
+        ...current,
+        nodes: nextNodes,
+        artifacts: nextArtifacts,
+        inbox: nextInbox,
+    });
+    await recordRecentWork(appDataRoot, saved);
+    return {
+        state: saved,
+        node: saved.nodes.find((n) => n.id === targetNode.id),
+        approvedArtifactIds,
+    };
+}
+
+/** 重新打开已完成节点，回落至 idle（或存在挂起待办时回落至 waiting）。 */
+async function reopenNode({
+    workspacePath,
+    workId,
+    nodeId,
+    appDataRoot = null,
+} = {}) {
+    const current = await readWorkState(workspacePath, workId);
+    const targetNode = resolveNodeRef(current.nodes, nodeId);
+    if (!targetNode) throw new Error(`未找到节点: ${nodeId}`);
+    const nextStatus = hasPendingUserAction(current, targetNode.id) ? 'waiting' : 'idle';
+    const res = await updateNodeState({
+        workspacePath: current.workspace.path,
+        workId: current.id,
+        nodeId: targetNode.id,
+        patch: { status: nextStatus, lastError: null },
+    });
+    await recordRecentWork(appDataRoot, res.state);
+    return res;
+}
+
 module.exports = {
     SCHEMA_VERSION,
     ARTIFACT_STATUSES,
@@ -2327,6 +2438,10 @@ module.exports = {
     PROPOSAL_STATUSES,
     NODE_TYPES,
     NODE_STATUSES,
+    normalizeNodeStatus,
+    hasPendingUserAction,
+    completeNode,
+    reopenNode,
     EXTERNAL_ADAPTERS,
     BLUEPRINT_DIR_NAME,
     WORKS_DIR_NAME,

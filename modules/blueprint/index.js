@@ -36,6 +36,8 @@ const NODE_HISTORY = 'blueprint:node-history';
 const NODE_START = 'blueprint:node-start';
 const NODE_PAUSE = 'blueprint:node-pause';
 const NODE_RESUME = 'blueprint:node-resume';
+const NODE_COMPLETE = 'blueprint:node-complete';
+const NODE_REOPEN = 'blueprint:node-reopen';
 const NODE_DELETE = 'blueprint:node-delete';
 const NODE_MOVE = 'blueprint:node-move';
 const NODE_MODEL = 'blueprint:node-model';
@@ -964,6 +966,35 @@ function register(host) {
         return { success: true, data: result };
     }));
 
+    handleChannel(NODE_COMPLETE, guardBlueprint(async (payload = {}) => {
+        const workspacePath = payload.workspacePath || activeWorkRef?.workspacePath;
+        const workId = payload.workId || activeWorkRef?.workId;
+        if (!workspacePath || !workId) {
+            return { success: false, message: '请先打开一个蓝图工作。' };
+        }
+        const result = await nodeRunner.completeNode({
+            workspacePath,
+            workId,
+            nodeId: payload.nodeId,
+            summary: payload.summary || '',
+        });
+        return { success: true, data: result };
+    }));
+
+    handleChannel(NODE_REOPEN, guardBlueprint(async (payload = {}) => {
+        const workspacePath = payload.workspacePath || activeWorkRef?.workspacePath;
+        const workId = payload.workId || activeWorkRef?.workId;
+        if (!workspacePath || !workId) {
+            return { success: false, message: '请先打开一个蓝图工作。' };
+        }
+        const result = await nodeRunner.reopenNode({
+            workspacePath,
+            workId,
+            nodeId: payload.nodeId,
+        });
+        return { success: true, data: result };
+    }));
+
     handleChannel(NODE_DELETE, guardBlueprint(async (payload = {}) => {
         const workspacePath = payload.workspacePath || activeWorkRef?.workspacePath;
         const workId = payload.workId || activeWorkRef?.workId;
@@ -1298,8 +1329,22 @@ function register(host) {
             createTopic: createTopicFn,
             appDataRoot: host.appDataRoot,
         });
-        nodeRunner.syncWork(res.state);
-        return { success: true, data: res };
+        let nextState = res.state;
+        const sourceNodeId = res.proposal?.sourceNodeId;
+        if (sourceNodeId) {
+            const sourceNode = nextState.nodes?.find((n) => n && n.id === sourceNodeId);
+            if (sourceNode && sourceNode.status === 'waiting' && !projectStore.hasPendingUserAction(nextState, sourceNodeId)) {
+                const synced = await projectStore.updateNodeState({
+                    workspacePath,
+                    workId,
+                    nodeId: sourceNodeId,
+                    patch: { status: 'idle', lastError: null },
+                });
+                nextState = synced.state;
+            }
+        }
+        nodeRunner.syncWork(nextState);
+        return { success: true, data: { ...res, state: nextState } };
     }));
 
     handleChannel(PROPOSAL_DISMISS, guardBlueprint(async (payload = {}) => {
@@ -1314,8 +1359,22 @@ function register(host) {
             proposalId: payload.proposalId,
             appDataRoot: host.appDataRoot,
         });
-        nodeRunner.syncWork(res.state);
-        return { success: true, data: res };
+        let nextState = res.state;
+        const sourceNodeId = res.proposal?.sourceNodeId;
+        if (sourceNodeId) {
+            const sourceNode = nextState.nodes?.find((n) => n && n.id === sourceNodeId);
+            if (sourceNode && sourceNode.status === 'waiting' && !projectStore.hasPendingUserAction(nextState, sourceNodeId)) {
+                const synced = await projectStore.updateNodeState({
+                    workspacePath,
+                    workId,
+                    nodeId: sourceNodeId,
+                    patch: { status: 'idle', lastError: null },
+                });
+                nextState = synced.state;
+            }
+        }
+        nodeRunner.syncWork(nextState);
+        return { success: true, data: { ...res, state: nextState } };
     }));
 
     handleChannel(EXTERNAL_PROBE, guardBlueprint(async (payload = {}) => {

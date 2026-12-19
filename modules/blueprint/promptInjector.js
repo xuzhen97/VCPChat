@@ -117,12 +117,23 @@ function buildNodeSystemPrompt({ work, node, resolvedPacks = null }) {
         }
     }
 
+    const completedWorkers = nodes.filter((n) => n && n.id !== node.id && n.status === 'done' && (n.completionSummary || (Array.isArray(artifacts) && artifacts.some((a) => a && a.ownerNodeId === n.id))));
+    if (completedWorkers.length > 0) {
+        lines.push('- 已完成节点结项摘要（下游可参考其定稿制品与结论）：');
+        for (const cw of completedWorkers) {
+            const sum = cw.completionSummary ? `：${cw.completionSummary}` : '';
+            lines.push(`  - [done] ${cw.code ? `${cw.code} ` : ''}${cw.name}${sum}`);
+        }
+    }
+
     const inbox = Array.isArray(work.inbox) ? work.inbox : [];
     const pendingInbox = inbox.filter((item) => item && item.nodeId === node.id && item.status === 'pending');
     if (pendingInbox.length > 0) {
         lines.push('- 本节点待用户审批/答复事项（等待收件箱处理）：');
         for (const item of pendingInbox) {
-            const kindText = item.kind === 'artifact_approval' ? '关键制品审批' : '待答复提问';
+            const kindText = item.kind === 'completion_review'
+                ? '结项验收'
+                : (item.kind === 'artifact_approval' ? '关键制品审批' : '待答复提问');
             lines.push(`  - [${kindText}] (${item.id}) ${item.title}${item.prompt ? ` — ${item.prompt}` : ''}`);
         }
     }
@@ -132,7 +143,7 @@ function buildNodeSystemPrompt({ work, node, resolvedPacks = null }) {
     if (isControlNode) {
         const allPendingInbox = inbox.filter((item) => item && item.status === 'pending');
         const allPendingProposals = (Array.isArray(work.proposals) ? work.proposals : []).filter((p) => p && p.status === 'pending');
-        const activeWorkers = nodes.filter((n) => n && n.id !== node.id && (n.status === 'running' || n.status === 'queued'));
+        const activeWorkers = nodes.filter((n) => n && n.id !== node.id && n.status === 'running');
         const staleOrErrorWorkers = nodes.filter((n) => n && n.id !== node.id && (n.status === 'error' || (Array.isArray(n.staleReasons) && n.staleReasons.length > 0)));
         const awaitingNotes = notes.filter((n) => n && n.status === 'awaiting_reply');
 
@@ -151,7 +162,7 @@ function buildNodeSystemPrompt({ work, node, resolvedPacks = null }) {
     lines.push(
         `- 正式协作工具（BlueprintController，优先使用）：当前若可用工具 \`BlueprintController\`，请优先直接调用其命令与蓝图联动（传 \`work_id: "${work.id}"\`, \`node_id: "${node.code || node.id}"\`），可直接获得实时返回与路径校验，无需在回复正文堆砌大段协议块：\n`
         + '  - 只读查询：`GetWorkStatus`（全局态势）、`ListNodes`（节点目录）、`GetArtifact`（制品详情及 `read_content=true` 读正文）\n'
-        + '  - 协作写回：`PublishArtifact`、`SendNote`、`ReplyNote`、`AskUser`、`ProposeNodes`'
+        + '  - 协作写回：`PublishArtifact`、`SendNote`、`ReplyNote`、`AskUser`、`ProposeNodes`、`SubmitCompletion`'
     );
     lines.push(
         '- 无工具回退·制品登记协议：若未挂载 BlueprintController 工具，可在回复末尾附带结构化块登记到蓝图制品台账（每项一块）：\n'
@@ -181,6 +192,12 @@ function buildNodeSystemPrompt({ work, node, resolvedPacks = null }) {
         + '<<<[BLUEPRINT_PROPOSE_NODES]>>>\n'
         + '{"title":"分工方案标题","summary":"整体分工思路","nodes":[{"name":"节点名称","description":"岗位职责与交付契约","agentName":"可选执行Agent名称","model":"可选覆盖模型","parentRef":"可选父节点编号(如N0)"}]}\n'
         + '<<<[END_BLUEPRINT_PROPOSE_NODES]>>>'
+    );
+    lines.push(
+        '- 交卷验收协议（当你认为已完成节点全部契约与产出、准备交由用户验收结项时附带，节点将进入待确认状态）：\n'
+        + '<<<[BLUEPRINT_SUBMIT_COMPLETION]>>>\n'
+        + '{"title":"可选验收标题","summary":"最终结项结论与核心产物说明"}\n'
+        + '<<<[END_BLUEPRINT_SUBMIT_COMPLETION]>>>'
     );
     return { marker, text: lines.join('\n') };
 }

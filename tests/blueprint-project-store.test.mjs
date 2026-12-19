@@ -755,7 +755,7 @@ test('工作区文件扫描与安全预览读取：过滤忽略目录、分类�
     }
 });
 
-test('S2.2 addExternalNode 创建 [AGY] 话题绑定外部配置并支持 queued 状态与增量合并', async () => {
+test('S2.2 addExternalNode 创建 [AGY] 话题绑定外部配置并支持运行态与增量合并', async () => {
     const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bp-s22-store-'));
     const wsPath = path.join(baseDir, 'ws');
     const appData = path.join(baseDir, 'appdata');
@@ -811,9 +811,9 @@ test('S2.2 addExternalNode 创建 [AGY] 话题绑定外部配置并支持 queued
             workspacePath: wsPath,
             workId: work.id,
             nodeId: added.node.id,
-            patch: { status: 'queued', external: { lastJobId: 'job_1', lastJobStatus: 'queued' } },
+            patch: { status: 'running', external: { lastJobId: 'job_1', lastJobStatus: 'queued' } },
         });
-        assert.equal(upd1.node.status, 'queued');
+        assert.equal(upd1.node.status, 'running');
         assert.equal(upd1.node.external.mode, 'patch');
         assert.equal(upd1.node.external.lastJobId, 'job_1');
 
@@ -821,7 +821,7 @@ test('S2.2 addExternalNode 创建 [AGY] 话题绑定外部配置并支持 queued
         const found = reloaded.nodes.find((n) => n.id === added.node.id);
         assert.equal(found.nodeType, 'external');
         assert.equal(found.executor, 'agy');
-        assert.equal(found.status, 'queued');
+        assert.equal(found.status, 'running');
 
         const defExt = await projectStore.addExternalNode({
             workspacePath: wsPath,
@@ -831,6 +831,193 @@ test('S2.2 addExternalNode 创建 [AGY] 话题绑定外部配置并支持 queued
             appDataRoot: appData,
         });
         assert.equal(defExt.node.external.effort, '');
+    } finally {
+        await fs.rm(baseDir, { recursive: true, force: true });
+    }
+});
+
+test('N6 节点模型可编辑更换：updateNodeState 落盘 model 覆写与清空，外部节点同步 external.model', async () => {
+    const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bp-n6-model-'));
+    const wsPath = path.join(baseDir, 'ws');
+    const appData = path.join(baseDir, 'appdata');
+    await fs.mkdir(wsPath, { recursive: true });
+    try {
+        let seq = 0;
+        const createTopic = async (opts) => ({
+            success: true,
+            scope: { itemType: 'agent', itemId: opts.agentId, topicId: `topic_${++seq}` },
+            topic: { id: `topic_${seq}`, name: opts.topicName },
+        });
+        const work = await projectStore.createWork({
+            workspace: { id: 'ws_n6', alias: '模型测试', path: wsPath, enabled: true },
+            name: '模型编辑',
+            controllerAgentId: 'agent_ctrl',
+            controllerAgentName: '总控',
+            createTopic,
+            appDataRoot: appData,
+        });
+        const { node: internalNode } = await projectStore.addInternalNode({
+            workspacePath: wsPath,
+            workId: work.id,
+            name: '内部节点',
+            agentId: 'agent_a',
+            model: 'deepseek-v4.1-flash-1214',
+            createTopic,
+            appDataRoot: appData,
+        });
+        assert.equal(internalNode.model, 'deepseek-v4.1-flash-1214');
+
+        const switched = await projectStore.updateNodeState({
+            workspacePath: wsPath,
+            workId: work.id,
+            nodeId: internalNode.id,
+            patch: { model: 'ark-code-latest' },
+        });
+        assert.equal(switched.node.model, 'ark-code-latest');
+        let reloaded = await projectStore.readWorkState(wsPath, work.id);
+        assert.equal(reloaded.nodes.find((n) => n.id === internalNode.id).model, 'ark-code-latest');
+
+        const cleared = await projectStore.updateNodeState({
+            workspacePath: wsPath,
+            workId: work.id,
+            nodeId: internalNode.id,
+            patch: { model: '' },
+        });
+        assert.equal(cleared.node.model, '');
+        reloaded = await projectStore.readWorkState(wsPath, work.id);
+        assert.equal(reloaded.nodes.find((n) => n.id === internalNode.id).model, '');
+
+        const { node: extNode } = await projectStore.addExternalNode({
+            workspacePath: wsPath,
+            workId: work.id,
+            name: '外部节点',
+            adapter: 'agy',
+            model: 'gemini-3-pro',
+            createTopic,
+            appDataRoot: appData,
+        });
+        assert.equal(extNode.model, 'gemini-3-pro');
+        assert.equal(extNode.external.model, 'gemini-3-pro');
+
+        const extSwitched = await projectStore.updateNodeState({
+            workspacePath: wsPath,
+            workId: work.id,
+            nodeId: extNode.id,
+            patch: { model: 'gemini-3-flash', external: { model: 'gemini-3-flash' } },
+        });
+        assert.equal(extSwitched.node.model, 'gemini-3-flash');
+        assert.equal(extSwitched.node.external.model, 'gemini-3-flash');
+        assert.equal(extSwitched.node.external.adapter, 'agy', '更换模型不应丢失外部适配器配置');
+
+        const extCleared = await projectStore.updateNodeState({
+            workspacePath: wsPath,
+            workId: work.id,
+            nodeId: extNode.id,
+            patch: { model: '', external: { model: '' } },
+        });
+        assert.equal(extCleared.node.model, '');
+        assert.equal(extCleared.node.external.model, '');
+        reloaded = await projectStore.readWorkState(wsPath, work.id);
+        const extReloaded = reloaded.nodes.find((n) => n.id === extNode.id);
+        assert.equal(extReloaded.model, '');
+        assert.equal(extReloaded.external.model, '');
+    } finally {
+        await fs.rm(baseDir, { recursive: true, force: true });
+    }
+});
+
+test('N5 5 态节点模型：旧状态静默迁移、hasPendingUserAction 与 completeNode/reopenNode 闭环', async () => {
+    const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bp-n5-state-'));
+    const wsPath = path.join(baseDir, 'ws');
+    const appData = path.join(baseDir, 'appdata');
+    await fs.mkdir(wsPath, { recursive: true });
+    try {
+        let seq = 0;
+        const createTopic = async (opts) => ({
+            success: true,
+            scope: { itemType: 'agent', itemId: opts.agentId, topicId: `topic_${++seq}` },
+            topic: { id: `topic_${seq}`, name: opts.topicName },
+        });
+        const work = await projectStore.createWork({
+            workspace: { id: 'ws_n5', alias: '状态测试', path: wsPath, enabled: true },
+            name: '5态状态机',
+            controllerAgentId: 'agent_ctrl',
+            controllerAgentName: '总控',
+            createTopic,
+            appDataRoot: appData,
+        });
+        const { node: n1 } = await projectStore.addInternalNode({
+            workspacePath: wsPath,
+            workId: work.id,
+            name: '设计节点',
+            agentId: 'agent_a',
+            createTopic,
+            appDataRoot: appData,
+        });
+        const { node: n2 } = await projectStore.addInternalNode({
+            workspacePath: wsPath,
+            workId: work.id,
+            name: '编码节点',
+            agentId: 'agent_b',
+            createTopic,
+            appDataRoot: appData,
+        });
+
+        assert.equal(projectStore.normalizeNodeStatus('queued'), 'running');
+        assert.equal(projectStore.normalizeNodeStatus('waiting_user'), 'waiting');
+        assert.equal(projectStore.normalizeNodeStatus('waiting_reply', { hasPending: false }), 'idle');
+        assert.equal(projectStore.normalizeNodeStatus('waiting_reply', { hasPending: true }), 'waiting');
+        assert.equal(projectStore.normalizeNodeStatus('stopped'), 'idle');
+        assert.equal(projectStore.normalizeNodeStatus('paused'), 'idle');
+        assert.equal(projectStore.normalizeNodeStatus('blocked'), 'idle');
+
+        // 旧状态写入磁盘再读出时自动归一
+        const stateFile = path.join(wsPath, '.blueprint', 'works', work.id, 'state.json');
+        const rawState = JSON.parse(await fs.readFile(stateFile, 'utf8'));
+        rawState.nodes = rawState.nodes.map((n) => {
+            if (n.id === n1.id) return { ...n, status: 'waiting_reply' };
+            if (n.id === n2.id) return { ...n, status: 'stopped' };
+            return n;
+        });
+        await fs.writeFile(stateFile, JSON.stringify(rawState, null, 2), 'utf8');
+        const migrated = await projectStore.readWorkState(wsPath, work.id);
+        assert.equal(migrated.nodes.find((n) => n.id === n1.id).status, 'idle');
+        assert.equal(migrated.nodes.find((n) => n.id === n2.id).status, 'idle');
+
+        // 登记草案制品并完成节点 → 自动升级为 approved 并写入结项回执
+        await fs.mkdir(path.join(wsPath, 'docs'), { recursive: true });
+        await fs.writeFile(path.join(wsPath, 'docs', 'spec.md'), '# Spec\n', 'utf8');
+        await projectStore.upsertArtifact({
+            workspacePath: wsPath,
+            workId: work.id,
+            ownerNodeId: n1.id,
+            kind: 'spec',
+            name: '设计稿',
+            path: 'docs/spec.md',
+            summary: '初版设计',
+            appDataRoot: appData,
+        });
+        const doneRes = await projectStore.completeNode({
+            workspacePath: wsPath,
+            workId: work.id,
+            nodeId: n1.id,
+            summary: '已完成核心设计文档',
+            appDataRoot: appData,
+        });
+        assert.equal(doneRes.node.status, 'done');
+        assert.equal(doneRes.node.completionSummary, '已完成核心设计文档');
+        assert.ok(doneRes.node.completedAt > 0);
+        assert.equal(doneRes.approvedArtifactIds.length, 1);
+        assert.equal(doneRes.state.artifacts[0].status, 'approved');
+
+        // 重开后回落 idle（如有未处理 inbox 则回落 waiting）
+        const reopened = await projectStore.reopenNode({
+            workspacePath: wsPath,
+            workId: work.id,
+            nodeId: n1.id,
+            appDataRoot: appData,
+        });
+        assert.equal(reopened.node.status, 'idle');
     } finally {
         await fs.rm(baseDir, { recursive: true, force: true });
     }

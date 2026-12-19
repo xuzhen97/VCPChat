@@ -29,6 +29,8 @@ module.exports = {
         blueprintStartNode: invoke('blueprint:node-start', 'payload').roles('utility'),
         blueprintPauseNode: invoke('blueprint:node-pause', 'payload').roles('utility'),
         blueprintResumeNode: invoke('blueprint:node-resume', 'payload').roles('utility'),
+        blueprintCompleteNode: invoke('blueprint:node-complete', 'payload').roles('utility'),
+        blueprintReopenNode: invoke('blueprint:node-reopen', 'payload').roles('utility'),
         blueprintDeleteNode: invoke('blueprint:node-delete', 'payload').roles('utility'),
         blueprintMoveNode: invoke('blueprint:node-move', 'payload').roles('utility'),
         blueprintUpdateNodeModel: invoke('blueprint:node-model', 'payload').roles('utility'),

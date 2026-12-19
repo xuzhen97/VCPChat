@@ -277,14 +277,40 @@ test('S3.2 BlueprintController 全套工具闭环：查询/读取/发布/纸条/
         assert.equal(afterState.inbox.filter((i) => i.title === '灯光色调选型').length, 1, '同轮重复 AskUser 不应重复入收件箱');
         assert.equal(afterState.notes.filter((n) => n.content === '请确认场景分辨率？').length, 1, '同轮重复 SendNote 不应重复派发');
         assert.equal(afterState.proposals.filter((p) => p.title === '扩展模块方案').length, 1, '同轮重复 ProposeNodes 不应重复生成');
+        assert.equal(afterState.nodes.find((n) => n.id === n1Res.node.id)?.status, 'waiting', '有待处理 AskUser/ProposeNodes 时 N1 应进入 waiting');
 
-        // 控制话题回执仍应总结工具阶段登记的制品与提问
+        // 6. SubmitCompletion 交卷验收 → 用户通过结项 → N1 进入 done 且名下草案制品升级为 approved
+        const submitRes = await controllerService.processToolCall({
+            command: 'SubmitCompletion',
+            title: '验收 N1 风格规范',
+            summary: '风格规范与扩展方案均已准备完毕',
+        }, n1Ctx);
+        assert.equal(submitRes.status, 'success');
+        assert.equal(submitRes.nodeStatus, 'waiting');
+
+        const reviewItem = (await projectStore.readWorkState(wsDir, work.id)).inbox.find((i) => i.kind === 'completion_review');
+        assert.ok(reviewItem, '应创建 completion_review 收件箱项');
+
+        const approvedRes = await runner.answerInboxItem({
+            workspacePath: wsDir,
+            workId: work.id,
+            inboxId: reviewItem.id,
+            decision: 'approved',
+            replyText: '验收通过',
+        });
+        const doneNode = approvedRes.state.nodes.find((n) => n.id === n1Res.node.id);
+        assert.equal(doneNode.status, 'done');
+        assert.equal(doneNode.completionSummary, '风格规范与扩展方案均已准备完毕');
+        assert.equal(approvedRes.state.artifacts.find((a) => a.id === 'art_style_doc')?.status, 'approved');
+
+        // 控制话题回执仍应总结工具阶段登记的制品、提问与最终结项通知
         const ctrlMsgs = await harness.historyQueue.read({
             itemType: 'agent',
             itemId: work.controlTopic.agentId,
             topicId: work.controlTopic.topicId,
         });
         assert.ok(ctrlMsgs.some((m) => String(m.content).includes('风格规范') && String(m.content).includes('灯光色调选型')));
+        assert.ok(ctrlMsgs.some((m) => String(m.content).includes('节点已完成') && String(m.content).includes('风格规范与扩展方案均已准备完毕')));
     } finally {
         if (prevBridge === undefined) delete globalThis[BLUEPRINT_CONTROLLER_BRIDGE_SYMBOL];
         else globalThis[BLUEPRINT_CONTROLLER_BRIDGE_SYMBOL] = prevBridge;

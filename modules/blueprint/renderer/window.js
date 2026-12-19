@@ -10,11 +10,10 @@ const api = window.utilityAPI || window.electronAPI || null;
 
 const STATUS_LABEL = {
     idle: '空闲',
-    queued: '排队中',
     running: '运行中',
-    waiting_reply: '待回复',
-    stopped: '已停止',
-    error: '错误',
+    waiting: '待确认',
+    error: '异常',
+    done: '已完成',
 };
 
 let cachedWorkspaces = [];
@@ -365,7 +364,10 @@ async function loadModels({ forceRefresh = false } = {}) {
     populateModelSelect();
     if (activeWork && selectedNodeId) {
         const current = activeWork.nodes?.find((n) => n.id === selectedNodeId);
-        if (current) populateDrawerModelSelect(current);
+        if (current) {
+            populateDrawerModelSelect(current);
+            populateInfoModelEditor(current);
+        }
     }
 }
 
@@ -1017,6 +1019,7 @@ async function loadExternalModels({ adapter = getSelectedExtAdapter(), forceRefr
         const current = activeWork.nodes?.find((n) => n.id === selectedNodeId);
         if (current?.nodeType === 'external' && (current.external?.adapter || 'agy') === adapter) {
             populateDrawerModelSelect(current);
+            populateInfoModelEditor(current);
         }
     }
     return cachedExternalModelsByAdapter.get(adapter) || [];
@@ -1310,8 +1313,8 @@ function updateHealthStrip(nodes) {
     let idle = 0;
     for (const n of nodes) {
         if (n.status === 'running') running += 1;
-        else if (n.status === 'waiting_reply') waiting += 1;
-        else idle += 1;
+        else if (n.status === 'waiting') waiting += 1;
+        else if (n.status === 'idle') idle += 1;
     }
     $('bp-count-running').textContent = String(running);
     $('bp-count-waiting').textContent = String(waiting);
@@ -1482,7 +1485,7 @@ function buildNodeCard(node) {
     card.querySelector('.bp-node-topic').textContent = node.topicId;
 
     const actBtn = card.querySelector('.bp-card-act');
-    const isRunning = node.status === 'running' || node.status === 'queued';
+    const isRunning = node.status === 'running';
     actBtn.textContent = isRunning ? '停止' : '开始';
     actBtn.addEventListener('click', (event) => {
         event.stopPropagation();
@@ -1631,6 +1634,80 @@ function populateDrawerModelSelect(node) {
     select.value = node.model || '';
 }
 
+function getNodeModelValue(node) {
+    if (!node) return '';
+    if (node.nodeType === 'external') return node.external?.model || node.model || '';
+    return node.model || '';
+}
+
+function populateInfoModelEditor(node) {
+    const input = $('bp-info-model-input');
+    const list = $('bp-info-model-options');
+    if (!input || !list || !node) return;
+    const isExternal = node.nodeType === 'external';
+    const agent = cachedAgents.find((a) => a.id === node.agentId);
+    const extAdapter = node.external?.adapter || 'agy';
+    input.value = getNodeModelValue(node);
+    input.placeholder = isExternal
+        ? `跟随 ${getExternalAdapterDisplayName(extAdapter)} 默认模型`
+        : (agent?.model ? `跟随 Agent 默认（${agent.model}）` : '跟随 Agent 默认模型');
+    list.innerHTML = '';
+    const seen = new Set();
+    const addOption = (value, label = '') => {
+        if (!value || seen.has(value)) return;
+        seen.add(value);
+        const opt = document.createElement('option');
+        opt.value = value;
+        if (label && label !== value) opt.label = label;
+        list.appendChild(opt);
+    };
+    if (isExternal) {
+        const extModels = cachedExternalModelsByAdapter.get(extAdapter) || [];
+        for (const item of extModels) {
+            if (!item?.id) continue;
+            addOption(item.id, item.name && item.name !== item.id ? `${item.name} (${item.id})` : item.id);
+        }
+        const extModelsState = externalModelsStateByAdapter.get(extAdapter);
+        if (extModels.length === 0 && !extModelsState?.loading && !extModelsState?.error) {
+            void loadExternalModels({ adapter: extAdapter, forceRefresh: false });
+        }
+        return;
+    }
+    for (const modelId of cachedModels) addOption(modelId);
+}
+
+async function applyNodeModelEdit(nextModel) {
+    if (!activeWork || !selectedNodeId) return false;
+    const node = activeWork.nodes?.find((n) => n && n.id === selectedNodeId);
+    if (!node) return false;
+    const model = typeof nextModel === 'string' ? nextModel.trim() : '';
+    const current = getNodeModelValue(node);
+    const input = $('bp-info-model-input');
+    if (model === current) {
+        if (input) input.value = current;
+        return true;
+    }
+    const res = await api?.blueprintUpdateNodeModel?.({
+        workspacePath: activeWork.workspace.path,
+        workId: activeWork.id,
+        nodeId: selectedNodeId,
+        model,
+    });
+    if (!res?.success) {
+        setFeedback($('bp-studio-feedback'), res?.message || '更新节点模型失败', 'error');
+        return false;
+    }
+    if (res.data?.state) {
+        activeWork = res.data.state;
+        renderCanvasNodes();
+        const idx = activeWork.nodes?.findIndex((n) => n && n.id === selectedNodeId) ?? 0;
+        const cur = activeWork.nodes?.[idx];
+        if (cur) syncDrawerHeader(cur, idx);
+    }
+    setFeedback($('bp-studio-feedback'), model ? `节点模型已切换为 ${model}` : '已恢复跟随默认模型', 'ok');
+    return true;
+}
+
 function updateComposerSendButton(node) {
     const btn = $('bp-node-start');
     if (!btn) return;
@@ -1640,7 +1717,7 @@ function updateComposerSendButton(node) {
         chatHost.updateSendButtonState();
         return;
     }
-    const isRunning = node?.status === 'running' || node?.status === 'queued';
+    const isRunning = node?.status === 'running';
     btn.dataset.mode = isRunning ? 'stop' : 'send';
     btn.title = isRunning ? '点击停止当前任务' : '发送 / 启动（Enter）';
     btn.innerHTML = isRunning
@@ -1677,8 +1754,13 @@ function syncDrawerHeader(node, idx = 0) {
         contractEl.hidden = true;
     }
 
-    $('bp-node-pause').disabled = node.status !== 'running' && node.status !== 'queued';
+    $('bp-node-pause').disabled = node.status !== 'running';
     $('bp-node-resume').disabled = false;
+    const toggleDoneBtn = $('bp-node-toggle-done');
+    if (toggleDoneBtn) {
+        toggleDoneBtn.disabled = node.status === 'running';
+        toggleDoneBtn.textContent = node.status === 'done' ? '重开' : '标记完成';
+    }
     populateDrawerModelSelect(node);
     updateComposerSendButton(node);
     renderDrawerInfo(node);
@@ -1766,15 +1848,12 @@ function renderDrawerInfo(node) {
     const isExternal = node.nodeType === 'external';
     const agentObj = cachedAgents.find((a) => a.id === node.agentId);
     const extAdapter = node.external?.adapter || 'agy';
-    const modelText = isExternal
-        ? (node.external?.model || node.model || `跟随 ${getExternalAdapterDisplayName(extAdapter)} 默认`)
-        : (node.model || (agentObj?.model ? `默认（${agentObj.model}）` : '跟随 Agent 默认模型'));
     if ($('bp-info-agent')) {
         $('bp-info-agent').textContent = isExternal
             ? `外部 CLI: ${getExternalAdapterDisplayName(extAdapter)}（独立工作记录载体）`
             : `${node.agentName || node.agentId}（${node.agentId}）`;
     }
-    if ($('bp-info-model')) $('bp-info-model').textContent = modelText;
+    populateInfoModelEditor(node);
     if ($('bp-info-ext-wrap') && $('bp-info-ext')) {
         if (isExternal) {
             const parts = [
@@ -2028,7 +2107,8 @@ function buildInboxCardEl(item, nodeNameById, artifactById) {
     const card = document.createElement('div');
     card.className = 'bp-art-item';
     const ownerLabel = nodeNameById.get(item.nodeId) || item.nodeId;
-    const isApproval = item.kind === 'artifact_approval';
+    const isApproval = item.kind === 'artifact_approval' || item.kind === 'completion_review';
+    const isCompletionReview = item.kind === 'completion_review';
     const art = item.artifactId ? artifactById.get(item.artifactId) : null;
 
     card.innerHTML = `
@@ -2049,7 +2129,9 @@ function buildInboxCardEl(item, nodeNameById, artifactById) {
         <div class="bp-note-reply-box" hidden></div>
     `;
     card.querySelector('strong').textContent = item.title;
-    card.querySelector('.bp-art-kind').textContent = isApproval ? '制品审批门' : '提问确认';
+    card.querySelector('.bp-art-kind').textContent = isCompletionReview
+        ? '结项验收'
+        : (isApproval ? '制品审批门' : '提问确认');
     card.querySelector('.bp-art-ver').textContent = formatInboxStatusLabel(item.status);
     card.querySelector('.bp-art-meta').textContent = art
         ? `节点：${ownerLabel} · ${art.path}（v${art.version || 1} · ${formatArtifactDigest(art)}）`
@@ -3708,7 +3790,7 @@ async function triggerStartNode(nodeId, promptText, pendingAttachments = []) {
         }
     }
     const startedStatus = res.data?.node?.status;
-    setFeedback($('bp-studio-feedback'), startedStatus === 'queued'
+    setFeedback($('bp-studio-feedback'), startedStatus === 'running' && res.data?.node?.external?.lastJobStatus === 'queued'
         ? '已加入外部执行队列，排队等待运行…'
         : '已提交推进，节点运行中…', 'ok');
     return true;
@@ -4049,6 +4131,23 @@ function wireActions() {
 
     $('bp-info-isolation-mode')?.addEventListener('change', (event) => {
         void runNodeIsolationPrepare(event.target?.value || 'auto');
+    });
+
+    $('bp-info-model-apply')?.addEventListener('click', () => {
+        void applyNodeModelEdit($('bp-info-model-input')?.value || '');
+    });
+    $('bp-info-model-reset')?.addEventListener('click', () => {
+        const input = $('bp-info-model-input');
+        if (input) input.value = '';
+        void applyNodeModelEdit('');
+    });
+    $('bp-info-model-input')?.addEventListener('keydown', (event) => {
+        if (event.key !== 'Enter') return;
+        event.preventDefault();
+        void applyNodeModelEdit(event.target.value || '');
+    });
+    $('bp-info-model-input')?.addEventListener('change', (event) => {
+        void applyNodeModelEdit(event.target.value || '');
     });
 
     // S3.3：节点级单路 Flowlock 开关与心跳参数（仅内部节点；冲突或外部节点由主进程拒绝并回显）
@@ -4516,6 +4615,33 @@ function wireActions() {
     };
     $('bp-node-resume')?.addEventListener('click', () => void triggerResume());
     $('bp-composer-resume')?.addEventListener('click', () => void triggerResume());
+    $('bp-node-toggle-done')?.addEventListener('click', async () => {
+        if (!activeWork || !selectedNodeId) return;
+        const node = activeWork.nodes?.find((n) => n && n.id === selectedNodeId);
+        if (!node) return;
+        const isDone = node.status === 'done';
+        const res = isDone
+            ? await api?.blueprintReopenNode?.({
+                workspacePath: activeWork.workspace.path,
+                workId: activeWork.id,
+                nodeId: selectedNodeId,
+            })
+            : await api?.blueprintCompleteNode?.({
+                workspacePath: activeWork.workspace.path,
+                workId: activeWork.id,
+                nodeId: selectedNodeId,
+            });
+        if (!res?.success) {
+            setFeedback($('bp-studio-feedback'), res?.message || (isDone ? '重开节点失败' : '标记完成失败'), 'error');
+            return;
+        }
+        if (res.data?.state) {
+            activeWork = res.data.state;
+            renderCanvasNodes();
+            void openNodeDrawer({ forceReload: false });
+        }
+        setFeedback($('bp-studio-feedback'), isDone ? '已重新打开节点' : '已标记节点完成', 'ok');
+    });
 
     $('bp-drawer-model')?.addEventListener('change', async (event) => {
         if (!activeWork || !selectedNodeId) return;
@@ -4618,7 +4744,7 @@ function wireBlueprintEvents() {
                 const node = activeWork.nodes?.[idx];
                 if (node) syncDrawerHeader(node, idx);
                 if (event.type === 'turn-persisted'
-                    || (event.type === 'node-status' && node?.nodeType === 'external' && (event.status === 'error' || event.status === 'stopped'))) {
+                    || (event.type === 'node-status' && node?.nodeType === 'external' && (event.status === 'error' || event.status === 'idle'))) {
                     void openNodeDrawer({ forceReload: true });
                 }
             } else if (selectedNodeId && !$('bp-drawer').hidden && (event.type === 'turn-persisted' || event.type === 'stale-propagated')) {

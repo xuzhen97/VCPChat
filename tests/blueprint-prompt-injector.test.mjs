@@ -452,3 +452,26 @@ test('S2.4 setPacks 按节点挂载的 masterId 与 skillIds 同步注入提示�
     assert.doesNotMatch(modelNext[0].content, /专家大师卡/);
     assert.doesNotMatch(modelNext[0].content, /色板校对/);
 });
+
+test('N5 promptInjector 注入已完成节点结项摘要与交卷验收协议', () => {
+    const injector = createPromptInjector();
+    injector.indexWork({
+        ...sampleWork,
+        nodes: [
+            {
+                ...sampleWork.nodes[0],
+                status: 'done',
+                completionSummary: '已锁定 64x64 暗黑赛博像素基调',
+            },
+            sampleWork.nodes[1],
+        ],
+    });
+    const next = injector.handleRequestMessages([{ role: 'user', content: '继续' }], {
+        agentId: 'agent_model',
+        topicId: 'topic_node_model',
+    });
+    assert.match(next[0].content, /已完成节点结项摘要/);
+    assert.match(next[0].content, /已锁定 64x64 暗黑赛博像素基调/);
+    assert.match(next[0].content, /SubmitCompletion/);
+    assert.match(next[0].content, /BLUEPRINT_SUBMIT_COMPLETION/);
+});

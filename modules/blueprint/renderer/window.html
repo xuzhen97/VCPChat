@@ -25,7 +25,7 @@
             <div class="bp-topbar-right">
                 <div class="bp-health-strip" id="bp-health-strip" hidden>
                     <span class="bp-pill" data-state="running"><i></i><b id="bp-count-running">0</b> 运行</span>
-                    <span class="bp-pill" data-state="waiting_reply"><i></i><b id="bp-count-waiting">0</b> 待回</span>
+                    <span class="bp-pill" data-state="waiting"><i></i><b id="bp-count-waiting">0</b> 待确认</span>
                     <span class="bp-pill" data-state="idle"><i></i><b id="bp-count-idle">0</b> 空闲</span>
                 </div>
                 <button type="button" class="bp-cmd-btn bp-inbox-pill" id="bp-topbar-inbox" hidden title="跳转并查看待审批或待回复收件箱">
@@ -220,6 +220,7 @@
                     <div class="bp-drawer-tools">
                         <button type="button" class="bp-cmd-btn" id="bp-node-pause" disabled>暂停</button>
                         <button type="button" class="bp-cmd-btn" id="bp-node-resume" disabled>恢复</button>
+                        <button type="button" class="bp-cmd-btn" id="bp-node-toggle-done" title="标记节点已完成或重新打开">标记完成</button>
                         <button type="button" class="bp-cmd-btn" id="bp-refresh-history" title="刷新 VCPChat 话题历史">刷新</button>
                         <button type="button" class="bp-cmd-btn" id="bp-node-open-vcp" title="切回 VCPChat 主窗口并打开此节点独立话题">在 VCPChat 打开</button>
                         <button type="button" class="bp-icon-btn" id="bp-close-drawer" title="收起对话栏" aria-label="收起对话栏">×</button>
@@ -274,7 +275,17 @@
                         </header>
                         <dl class="bp-info-kv">
                             <div><dt>执行 Agent</dt><dd id="bp-info-agent">-</dd></div>
-                            <div><dt>使用模型</dt><dd class="bp-mono" id="bp-info-model">-</dd></div>
+                            <div>
+                                <dt>使用模型</dt>
+                                <dd class="bp-info-model-edit">
+                                    <input type="text" id="bp-info-model-input" class="bp-mono" list="bp-info-model-options" autocomplete="off" spellcheck="false" placeholder="跟随 Agent 默认模型" title="下拉选择或直接输入模型 ID；留空 = 跟随默认">
+                                    <datalist id="bp-info-model-options"></datalist>
+                                    <span class="bp-info-model-actions">
+                                        <button type="button" class="bp-cmd-btn bp-mini-link" id="bp-info-model-apply" title="保存模型设置">保存</button>
+                                        <button type="button" class="bp-cmd-btn bp-mini-link" id="bp-info-model-reset" title="清除节点模型覆盖，跟随默认模型">跟随默认</button>
+                                    </span>
+                                </dd>
+                            </div>
                             <div id="bp-info-ext-wrap" hidden><dt>外部执行器</dt><dd class="bp-mono" id="bp-info-ext">-</dd></div>
                             <div><dt>VCPChat 话题</dt><dd class="bp-mono" id="bp-info-topic">-</dd></div>
                             <div><dt>关联 V 工程</dt><dd class="bp-mono" id="bp-info-forge">未绑定（按需自动创建）</dd></div>

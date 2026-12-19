@@ -279,11 +279,11 @@ test('S3.3 recoverWorkState：重连存活 detached job、结算已退出 job �
         const first = await runner.recoverWorkState({ workspacePath: wsPath, workId: work.id });
         assert.deepEqual(first.summary, { attachedAlive: 1, settledExited: 1, canceledQueued: 1, resetInterrupted: 1 });
         const nodeById = new Map(first.state.nodes.map((n) => [n.id, n]));
-        assert.equal(nodeById.get(internal.node.id).status, 'stopped');
+        assert.equal(nodeById.get(internal.node.id).status, 'idle');
         assert.match(nodeById.get(internal.node.id).lastError, /宿主可能已重启/);
-        assert.equal(nodeById.get(extQueued.node.id).status, 'stopped');
+        assert.equal(nodeById.get(extQueued.node.id).status, 'idle');
         assert.equal(nodeById.get(extQueued.node.id).external.lastJobStatus, 'canceled');
-        assert.equal(nodeById.get(extDead.node.id).status, 'waiting_reply');
+        assert.equal(nodeById.get(extDead.node.id).status, 'idle');
         assert.equal(nodeById.get(extDead.node.id).external.lastJobId, 'job_dead');
         assert.equal(nodeById.get(extAlive.node.id).status, 'running');
         assert.equal(nodeById.get(extAlive.node.id).external.lastJobId, 'job_alive');
@@ -312,7 +312,7 @@ test('S3.3 recoverWorkState：重连存活 detached job、结算已退出 job �
         const aliveMeta = JSON.parse(await fs.readFile(path.join(jobRoot, 'meta', 'job_alive.json'), 'utf8'));
         assert.equal(aliveMeta.status, 'completed');
         const finalState = await projectStore.readWorkState(wsPath, work.id);
-        assert.equal(finalState.nodes.find((n) => n.id === extAlive.node.id).status, 'waiting_reply');
+        assert.equal(finalState.nodes.find((n) => n.id === extAlive.node.id).status, 'idle');
     } finally {
         runner.clear({ keepDetachedJobs: false });
         if (aliveChild?.pid && isProcessAlive(aliveChild.pid)) {

@@ -263,9 +263,24 @@ function extractProposeNodesBlocks(rawText) {
     return proposals;
 }
 
+function extractSubmitCompletionBlocks(rawText) {
+    return extractTaggedJsonItems(rawText, '<<<[BLUEPRINT_SUBMIT_COMPLETION]>>>', '<<<[END_BLUEPRINT_SUBMIT_COMPLETION]>>>')
+        .map((item) => {
+            const summary = typeof item.summary === 'string'
+                ? item.summary.trim()
+                : (typeof item.conclusion === 'string' ? item.conclusion.trim() : '');
+            if (!summary) return null;
+            return {
+                title: typeof item.title === 'string' ? item.title.trim() : '',
+                summary,
+            };
+        })
+        .filter(Boolean);
+}
+
 function stripBlueprintProtocolBlocks(text) {
     return String(text || '')
-        .replace(/<<<\[BLUEPRINT_(?:PUBLISH_ARTIFACT|ASK_USER|SEND_NOTE|PROPOSE_NODES)\]>>>[\s\S]*?<<<\[END_BLUEPRINT_(?:PUBLISH_ARTIFACT|ASK_USER|SEND_NOTE|PROPOSE_NODES)\]>>>/g, '')
+        .replace(/<<<\[BLUEPRINT_(?:PUBLISH_ARTIFACT|ASK_USER|SEND_NOTE|PROPOSE_NODES|SUBMIT_COMPLETION)\]>>>[\s\S]*?<<<\[END_BLUEPRINT_(?:PUBLISH_ARTIFACT|ASK_USER|SEND_NOTE|PROPOSE_NODES|SUBMIT_COMPLETION)\]>>>/g, '')
         .replace(/<<<\[BLUEPRINT_REPLY_NOTE:[^\]]*\]>>>[\s\S]*?<<<\[END_BLUEPRINT_REPLY_NOTE\]>>>/g, '');
 }
 
@@ -778,7 +793,7 @@ function createNodeRunner({
                 },
             }).catch(() => {});
             const updated = await persistStatus(entry, {
-                status: 'stopped',
+                status: 'idle',
                 lastError: null,
                 external: externalPatch,
             });
@@ -787,7 +802,7 @@ function createNodeRunner({
                 workId: entry.workId,
                 nodeId: entry.nodeId,
                 topicId: scope.topicId,
-                status: 'stopped',
+                status: 'idle',
                 state: updated?.state || null,
             });
             return;
@@ -1043,7 +1058,7 @@ function createNodeRunner({
             streamState.startTimer = setTimeout(() => ensureExternalStreamStarted(streamState), 20);
         }
 
-        const initialStatus = job.status === 'running' ? 'running' : 'queued';
+        const initialStatus = 'running';
         const updated = await projectStore.updateNodeState({
             workspacePath: work.workspace.path,
             workId: work.id,
@@ -1476,9 +1491,9 @@ function createNodeRunner({
             if (!isAborted) {
                 logger.warn?.('[BlueprintRunner] 模型覆盖节点执行失败:', error?.message || error);
             }
-            const status = isAborted ? 'stopped' : 'error';
+            const status = isAborted ? 'idle' : 'error';
             const patch = isAborted
-                ? { status: 'stopped', lastError: null }
+                ? { status: 'idle', lastError: null }
                 : { status: 'error', lastError: String(error?.message || error) };
             const updated = await persistStatus(entry, patch);
             emitEvent({
@@ -1521,7 +1536,7 @@ function createNodeRunner({
                 workId: work.id,
                 nodeId: node.id,
                 patch: {
-                    status: 'stopped',
+                    status: 'idle',
                     lastError: null,
                     ...(targetJobId ? { external: { lastJobId: targetJobId, lastJobStatus: 'canceled' } } : {}),
                 },
@@ -1532,7 +1547,7 @@ function createNodeRunner({
                 workId: work.id,
                 nodeId: node.id,
                 topicId: node.topicId,
-                status: 'stopped',
+                status: 'idle',
                 state: updated.state,
             });
             return { state: updated.state, node: updated.node, result };
@@ -1568,7 +1583,7 @@ function createNodeRunner({
             workspacePath: work.workspace.path,
             workId: work.id,
             nodeId: node.id,
-            patch: { status: 'stopped', lastError: null },
+            patch: { status: 'idle', lastError: null },
         });
         syncWork(updated.state);
         emitEvent({
@@ -1576,7 +1591,7 @@ function createNodeRunner({
             workId: work.id,
             nodeId: node.id,
             topicId: node.topicId,
-            status: 'stopped',
+            status: 'idle',
             state: updated.state,
         });
         return { state: updated.state, node: updated.node, result };
@@ -1731,13 +1746,13 @@ function createNodeRunner({
         if (payload.type === 'end' && payload.aborted) {
             activeMessageIds.delete(context.topicId);
             streamBuffers.delete(context.topicId);
-            void persistStatus(entry, { status: 'stopped', lastError: null }).then((updated) => {
+            void persistStatus(entry, { status: 'idle', lastError: null }).then((updated) => {
                 emitEvent({
                     type: 'node-status',
                     workId: entry.workId,
                     nodeId: entry.nodeId,
                     topicId: context.topicId,
-                    status: 'stopped',
+                    status: 'idle',
                     state: updated?.state || null,
                 });
             });
@@ -2169,7 +2184,7 @@ function createNodeRunner({
         const toolTracker = turnToolActions.get(scope.topicId) || null;
         turnToolActions.delete(scope.topicId);
         const updated = await persistStatus(entry, {
-            status: 'waiting_reply',
+            status: 'idle',
             lastError: null,
             lastCompletedAt: Date.now(),
         });
@@ -2307,6 +2322,45 @@ function createNodeRunner({
             }
         }
 
+        // N5：幂等解析 BLUEPRINT_SUBMIT_COMPLETION 交卷验收请求（创建 completion_review 收件箱项，节点进入 waiting）
+        const completionBlocks = extractSubmitCompletionBlocks(rawMessageText);
+        if (completionBlocks.length > 0 && !postedReceipts.has(`comp:${receiptKey}`)) {
+            postedReceipts.add(`comp:${receiptKey}`);
+            for (const block of completionBlocks) {
+                if (toolTracker?.submittedCompletionSummaries?.has(block.summary)) continue;
+                try {
+                    const compTitle = block.title || `验收完成：${entry.nodeCode ? `${entry.nodeCode} ` : ''}${entry.nodeName}`.trim();
+                    const createdComp = await projectStore.createInboxItem({
+                        workspacePath: entry.workspacePath,
+                        workId: entry.workId,
+                        kind: 'completion_review',
+                        nodeId: entry.nodeId,
+                        title: compTitle,
+                        prompt: block.summary,
+                        options: ['通过并标记完成', '打回继续修改'],
+                        appDataRoot,
+                    });
+                    const updComp = await projectStore.updateNodeState({
+                        workspacePath: entry.workspacePath,
+                        workId: entry.workId,
+                        nodeId: entry.nodeId,
+                        patch: { status: 'waiting', completionSummary: block.summary },
+                    });
+                    work = updComp.state;
+                    syncWork(work);
+                    createdInboxItems.push(createdComp.item);
+                    emitEvent({
+                        type: 'inbox-updated',
+                        workId: entry.workId,
+                        item: createdComp.item,
+                        state: work,
+                    });
+                } catch (error) {
+                    logger.warn?.('[BlueprintRunner] 解析交卷验收请求失败:', error?.message || error);
+                }
+            }
+        }
+
         // 幂等将摘要回执写入项目控制话题（N0 自身话题不重复自写；是否唤醒总控由 controlTopic.autoWake 决定）
         const isControlSelf = work?.controlTopic?.topicId && work.controlTopic.topicId === scope.topicId;
         if (!isControlSelf && work?.controlTopic?.agentId && work.controlTopic.topicId
@@ -2375,13 +2429,25 @@ function createNodeRunner({
             }
         }
 
+        const finalNodeStatus = projectStore.hasPendingUserAction(work, entry.nodeId) ? 'waiting' : 'idle';
+        const currentFinalNode = work?.nodes?.find((n) => n && n.id === entry.nodeId);
+        if (currentFinalNode && currentFinalNode.status !== finalNodeStatus && currentFinalNode.status !== 'done') {
+            const syncedStatus = await persistStatus(entry, {
+                status: finalNodeStatus,
+                lastError: null,
+            });
+            if (syncedStatus?.state) {
+                work = syncedStatus.state;
+            }
+        }
+
         emitEvent({
             type: 'turn-persisted',
             workId: entry.workId,
             nodeId: entry.nodeId,
             topicId: scope.topicId,
             messageId,
-            status: 'waiting_reply',
+            status: finalNodeStatus,
             publishedArtifacts,
             createdInboxItems,
             createdProposals,
@@ -2420,12 +2486,26 @@ function createNodeRunner({
         const admission = typeof getTopicAdmission === 'function' ? getTopicAdmission() : null;
         if (node?.agentId && node?.topicId && admission?.submit) {
             let noticeBody;
-            if (decision === 'approved') {
+            if (item.kind === 'completion_review' && decision === 'approved') {
+                noticeBody = `[用户回了] 节点结项验收通过：已确认「${node.name}」完成。${item.replyText ? `\n附言：${item.replyText}` : ''}`;
+            } else if (item.kind === 'completion_review' && decision === 'rejected') {
+                noticeBody = `[用户回了] 节点结项验收打回：请根据以下意见继续修改：\n${item.replyText || '请补充完善后重新提交完成。'}`;
+            } else if (decision === 'approved') {
                 noticeBody = `[用户回了] 关键制品审批放行：已批准「${artifact?.name || item.title}」${item.replyText ? `\n附言：${item.replyText}` : ''}`;
             } else if (decision === 'rejected') {
                 noticeBody = `[用户回了] 关键制品审批驳回：请根据以下意见修改「${artifact?.name || item.title}」：\n${item.replyText || '请按需求调整后重新提交。'}`;
             } else {
                 noticeBody = `[用户回了] 对「${item.title}」的答复：\n${item.replyText}`;
+            }
+
+            if (item.kind === 'completion_review' && decision === 'approved') {
+                const doneRes = await completeNode({
+                    workspacePath: res.state.workspace.path,
+                    workId: res.state.id,
+                    nodeId: node.id,
+                    summary: item.prompt || node.completionSummary || '',
+                });
+                res.state = doneRes.state;
             }
 
             const shouldWake = Boolean(wakeNode && (decision === 'answered' || decision === 'rejected'));
@@ -2464,6 +2544,16 @@ function createNodeRunner({
                         workId: res.state.id,
                         nodeId: node.id,
                         patch: { status: 'running', lastError: null },
+                    });
+                    res.state = updated.state;
+                    syncWork(res.state);
+                } else if (!(item.kind === 'completion_review' && decision === 'approved')) {
+                    const nextStatus = projectStore.hasPendingUserAction(res.state, node.id) ? 'waiting' : 'idle';
+                    const updated = await projectStore.updateNodeState({
+                        workspacePath: res.state.workspace.path,
+                        workId: res.state.id,
+                        nodeId: node.id,
+                        patch: { status: nextStatus, lastError: null },
                     });
                     res.state = updated.state;
                     syncWork(res.state);
@@ -2708,7 +2798,7 @@ function createNodeRunner({
             node = work.nodes?.find((n) => n && n.topicId === topicHint) || null;
         }
         if (!node && nodeRef) {
-            node = projectStore.resolveNodeRef(work, nodeRef);
+            node = projectStore.resolveNodeRef(work.nodes || [], nodeRef);
         }
         if (!node && trustedAgentId) {
             const agentMatches = (work.nodes || []).filter((n) => n && n.agentId === trustedAgentId);
@@ -3043,6 +3133,53 @@ function createNodeRunner({
                 };
             }
 
+            if (command === 'SubmitCompletion') {
+                const summary = String(rawArgs.summary || rawArgs.conclusion || rawArgs.content || '').trim();
+                if (!summary) {
+                    return { status: 'error', error: 'SubmitCompletion 必须提供 summary（结项结论摘要）' };
+                }
+                const title = String(rawArgs.title || `验收完成：${node.code || ''} ${node.name}`).trim();
+                const created = await projectStore.createInboxItem({
+                    workspacePath: entry.workspacePath,
+                    workId: entry.workId,
+                    kind: 'completion_review',
+                    nodeId: node.id,
+                    title,
+                    prompt: summary,
+                    options: ['通过并标记完成', '打回继续修改'],
+                    appDataRoot,
+                });
+                const updatedNodeRes = await projectStore.updateNodeState({
+                    workspacePath: entry.workspacePath,
+                    workId: entry.workId,
+                    nodeId: node.id,
+                    patch: { status: 'waiting', completionSummary: summary },
+                });
+                syncWork(updatedNodeRes.state);
+                const tracker = getTurnToolTracker(entry.topicId, true);
+                if (tracker) {
+                    if (!tracker.submittedCompletionSummaries) tracker.submittedCompletionSummaries = new Set();
+                    tracker.submittedCompletionSummaries.add(summary);
+                    tracker.createdInboxItems.push(created.item);
+                }
+                emitEvent({
+                    type: 'inbox-updated',
+                    workId: entry.workId,
+                    item: created.item,
+                    state: updatedNodeRes.state,
+                });
+                return {
+                    status: 'success',
+                    inboxItem: {
+                        id: created.item.id,
+                        kind: created.item.kind,
+                        title: created.item.title,
+                        status: created.item.status,
+                    },
+                    nodeStatus: 'waiting',
+                };
+            }
+
             return { status: 'error', error: `不支持的 BlueprintController 命令：${command}` };
         } catch (error) {
             return {
@@ -3304,7 +3441,7 @@ function createNodeRunner({
                 workId: work.id,
                 nodeId: node.id,
                 patch: {
-                    status: 'stopped',
+                    status: 'idle',
                     lastError: '宿主重启前排队中的外部任务已中止，可点击继续重派',
                     external: { lastJobId: meta.id, lastJobStatus: 'canceled' },
                 },
@@ -3316,7 +3453,7 @@ function createNodeRunner({
                 workId: work.id,
                 nodeId: node.id,
                 topicId: node.topicId,
-                status: 'stopped',
+                status: 'idle',
                 state: work,
             });
             summary.canceledQueued += 1;
@@ -3334,7 +3471,7 @@ function createNodeRunner({
                 workId: work.id,
                 nodeId: node.id,
                 patch: {
-                    status: 'stopped',
+                    status: 'idle',
                     lastError: '上次会话未正常结束（宿主可能已重启），可点击继续恢复',
                 },
             });
@@ -3345,7 +3482,7 @@ function createNodeRunner({
                 workId: work.id,
                 nodeId: node.id,
                 topicId: node.topicId,
-                status: 'stopped',
+                status: 'idle',
                 state: work,
             });
             summary.resetInterrupted += 1;
@@ -3379,11 +3516,97 @@ function createNodeRunner({
         externalStreamStates.clear();
     }
 
+    /** 手动或经审批将节点标记为完成（done），升级草案制品并向 N0 总控投递结项回执。 */
+    async function completeNode({ workspacePath, workId, nodeId, summary = '' } = {}) {
+        const res = await projectStore.completeNode({
+            workspacePath,
+            workId,
+            nodeId,
+            summary,
+            appDataRoot,
+        });
+        syncWork(res.state);
+        const work = res.state;
+        const node = res.node;
+        emitEvent({
+            type: 'node-status',
+            workId: work.id,
+            nodeId: node.id,
+            topicId: node.topicId,
+            status: 'done',
+            state: work,
+        });
+
+        const admission = typeof getTopicAdmission === 'function' ? getTopicAdmission() : null;
+        const isRoot = node.role === 'root' || node.id === 'node_root';
+        if (!isRoot && work?.controlTopic?.agentId && work?.controlTopic?.topicId && admission?.submit) {
+            const ownedArts = (work.artifacts || []).filter((a) => a && a.ownerNodeId === node.id);
+            const artLines = ownedArts.length > 0
+                ? `\n\n定稿制品：\n${ownedArts.map((a) => `- [${a.status}] ${a.name}（\`${a.path}\`）`).join('\n')}`
+                : '';
+            const summaryLine = node.completionSummary ? `\n\n结项回执：\n${node.completionSummary}` : '';
+            const content = `✅ 节点已完成：${node.code || ''} ${node.name}${summaryLine}${artLines}`;
+            try {
+                await admission.submit({
+                    scope: {
+                        itemType: 'agent',
+                        itemId: work.controlTopic.agentId,
+                        topicId: work.controlTopic.topicId,
+                    },
+                    message: {
+                        id: `msg_bp_done_${node.id}_${Date.now()}`,
+                        role: 'assistant',
+                        name: `${node.code || ''} ${node.name}`.trim(),
+                        agentId: node.agentId || work.controlTopic.agentId,
+                        content,
+                        timestamp: Date.now(),
+                        isThinking: false,
+                        finishReason: 'completed',
+                        _metadata: {
+                            createdBy: 'feature:Blueprint',
+                            sourceKind: 'node-completed',
+                            sourceNodeId: node.id,
+                            sourceNodeCode: node.code || '',
+                        },
+                    },
+                    requestId: `bp_done_${node.id}_${Date.now()}`,
+                    triggerPolicy: work.controlTopic.autoWake === true ? 'reply' : 'none',
+                    invitePrompt: '[系统提示:] 蓝图子节点已正式完成结项，请结合定稿制品与结项回执推进后续工作。',
+                });
+            } catch (error) {
+                logger.warn?.('[BlueprintRunner] 写入结项回执失败:', error?.message || error);
+            }
+        }
+        return res;
+    }
+
+    /** 重新打开已完成节点。 */
+    async function reopenNode({ workspacePath, workId, nodeId } = {}) {
+        const res = await projectStore.reopenNode({
+            workspacePath,
+            workId,
+            nodeId,
+            appDataRoot,
+        });
+        syncWork(res.state);
+        emitEvent({
+            type: 'node-status',
+            workId: res.state.id,
+            nodeId: res.node.id,
+            topicId: res.node.topicId,
+            status: res.node.status,
+            state: res.state,
+        });
+        return res;
+    }
+
     return {
         syncWork,
         startNode,
         pauseNode,
         resumeNode,
+        completeNode,
+        reopenNode,
         sendNote,
         answerInboxItem,
         notifyStalePropagation,

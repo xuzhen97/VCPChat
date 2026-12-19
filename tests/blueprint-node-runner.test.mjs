@@ -48,7 +48,7 @@ async function createSampleWork(baseDir, { autoWake = false } = {}) {
     return { wsPath, state, node };
 }
 
-test('startNode 经中央入场推进，onTurnPersisted 更新 waiting_reply 并幂等写控制话题回执', async () => {
+test('startNode 经中央入场推进，onTurnPersisted 回落 idle 并幂等写控制话题回执', async () => {
     const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vcp-bp-run-'));
     try {
         const { wsPath, state, node } = await createSampleWork(baseDir, { autoWake: false });
@@ -118,7 +118,7 @@ test('startNode 经中央入场推进，onTurnPersisted 更新 waiting_reply 并
 
         const persisted = await projectStore.readWorkState(wsPath, state.id);
         const persistedWorker = persisted.nodes.find((n) => n.id === node.id);
-        assert.equal(persistedWorker.status, 'waiting_reply');
+        assert.equal(persistedWorker.status, 'idle');
         assert.ok(events.some((ev) => ev.type === 'turn-persisted' && ev.nodeId === node.id));
 
         // N0 入口节点自身完成回合时不自写重复回执
@@ -164,7 +164,7 @@ test('pauseNode 携带 activeMessageId 调用 interruptTopic，resumeNode 调用
         runner.onRequestStart('msg_active_9', { agentId: node.agentId, topicId: node.topicId });
 
         const paused = await runner.pauseNode({ workspacePath: wsPath, workId: state.id, nodeId: node.id });
-        assert.equal(paused.node.status, 'stopped');
+        assert.equal(paused.node.status, 'idle');
         assert.equal(interruptCalls.length, 1);
         assert.equal(interruptCalls[0].messageId, 'msg_active_9');
         assert.equal(interruptCalls[0].scope.topicId, node.topicId);
@@ -997,7 +997,8 @@ if (printArg.includes('--slow-sleep')) {
         const turn2Ev = await waitForEvent(
             (e, idx = emitted.indexOf(e)) => idx >= evOffset && e.type === 'turn-persisted' && e.nodeId === extNode.id
         );
-        assert.equal(turn2Ev.status, 'waiting_reply');
+        // style-contract 属关键制品，turn1 已入收件箱待审批 → 节点保持 waiting
+        assert.equal(turn2Ev.status, 'waiting');
 
         const invLines = (await fs.readFile(captureLog, 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
         assert.equal(invLines.length, 2);
@@ -1030,7 +1031,7 @@ if (printArg.includes('--slow-sleep')) {
             workId: work.id,
             nodeId: slowNode.id,
         });
-        assert.equal(paused.node.status, 'stopped');
+        assert.equal(paused.node.status, 'idle');
         assert.equal(paused.node.external.lastJobStatus, 'canceled');
     } finally {
         runner.clear();

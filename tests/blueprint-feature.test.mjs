@@ -1155,3 +1155,57 @@ test('路线 A 嵌入真身：blueprint-embed.css / preloadApi / 嵌入模式 in
         else globalThis.document = prevDoc;
     }
 });
+
+test('N6 节点模型可编辑更换：信息面板 input+datalist 与保存/跟随默认接线 blueprintUpdateNodeModel', () => {
+    const html = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'window.html'), 'utf8');
+    const dom = new JSDOM(html);
+    const doc = dom.window.document;
+    const input = doc.getElementById('bp-info-model-input');
+    assert.ok(input, '缺少信息面板模型输入框 #bp-info-model-input');
+    assert.equal(input.tagName, 'INPUT');
+    assert.equal(input.getAttribute('list'), 'bp-info-model-options');
+    assert.equal(doc.getElementById('bp-info-model-options')?.tagName, 'DATALIST');
+    assert.ok(doc.getElementById('bp-info-model-apply'), '缺少保存按钮 #bp-info-model-apply');
+    assert.ok(doc.getElementById('bp-info-model-reset'), '缺少跟随默认按钮 #bp-info-model-reset');
+    assert.equal(doc.getElementById('bp-info-model'), null, '旧只读文本 #bp-info-model 应已替换为可编辑控件');
+
+    const windowJs = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'window.js'), 'utf8');
+    assert.match(windowJs, /function getNodeModelValue\(node\)/);
+    assert.match(windowJs, /function populateInfoModelEditor\(node\)/);
+    assert.match(windowJs, /async function applyNodeModelEdit\(/);
+    assert.match(windowJs, /\$\('bp-info-model-apply'\)\?\.addEventListener\('click'[\s\S]*?applyNodeModelEdit/);
+    assert.match(windowJs, /\$\('bp-info-model-reset'\)\?\.addEventListener\('click'[\s\S]*?applyNodeModelEdit\(''\)/);
+    assert.match(windowJs, /blueprintUpdateNodeModel\?\.\(\{[\s\S]*?nodeId: selectedNodeId,[\s\S]*?\bmodel,/);
+    assert.match(windowJs, /populateInfoModelEditor\(current\)/);
+
+    const css = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'blueprint.css'), 'utf8');
+    assert.match(css, /\.bp-info-model-edit\s*\{/);
+    assert.match(css, /\.bp-info-model-edit input\s*\{/);
+    assert.match(css, /\.bp-info-model-actions\s*\{/);
+
+    const indexSrc = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'index.js'), 'utf8');
+    assert.match(indexSrc, /handleChannel\(NODE_MODEL,[\s\S]*?targetNode\?\.nodeType === 'external'[\s\S]*?\{ model, external: \{ model \} \}/);
+});
+
+test('N5 节点 5 态展示与结项控制：preload/index 通道与抽屉完成/重开按钮接线完整', () => {
+    assert.ok(preloadApi.api.blueprintCompleteNode);
+    assert.ok(preloadApi.api.blueprintReopenNode);
+
+    const html = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'window.html'), 'utf8');
+    const dom = new JSDOM(html);
+    const doc = dom.window.document;
+    assert.ok(doc.getElementById('bp-node-toggle-done'), '缺少抽屉标记完成/重开按钮 #bp-node-toggle-done');
+    const waitPill = doc.querySelector('.bp-health-strip .bp-pill[data-state="waiting"]');
+    assert.ok(waitPill, '顶栏健康条应使用 data-state="waiting"');
+
+    const windowJs = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'window.js'), 'utf8');
+    assert.match(windowJs, /waiting:\s*'待确认'/);
+    assert.match(windowJs, /done:\s*'已完成'/);
+    assert.match(windowJs, /blueprintCompleteNode/);
+    assert.match(windowJs, /blueprintReopenNode/);
+
+    const css = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'blueprint.css'), 'utf8');
+    assert.match(css, /\.bp-node-card\[data-status="waiting"\] \.bp-node-spine/);
+    assert.match(css, /\.bp-node-card\[data-status="done"\] \.bp-node-spine/);
+    assert.match(css, /\.bp-status-chip\[data-status="done"\]/);
+});
