@@ -311,6 +311,7 @@ function createNodeRunner({
     getAgentConfigManager = () => null,
     readSettings = null,
     getBackgroundTransport = () => null,
+    preferNativeModelOverride = false,
     appDataRoot = null,
     fileManager = null,
     resolveConversationContext = null,
@@ -1193,8 +1194,11 @@ function createNodeRunner({
         })();
         const historyQueue = typeof getHistoryQueue === 'function' ? getHistoryQueue() : null;
         const agentConfigManager = typeof getAgentConfigManager === 'function' ? getAgentConfigManager() : null;
+        // 若宿主支持 chat:request-model-config 钩子，直接走原生 admission 流式链路，
+        // 由 promptInjector.handleRequestModelConfig 在发请求前透明覆写模型（保留完整流式+双端状态同步）；
+        // 仅在独立单测等无原生钩子环境回退到后台非流式 runModelOverrideTurn。
         const useModelOverrideDispatch = Boolean(
-            overrideModel && node.status !== 'running'
+            overrideModel && !preferNativeModelOverride && node.status !== 'running'
             && central?.send && historyQueue?.read && historyQueue?.mutate
             && agentConfigManager?.getAgentPaths && typeof readSettings === 'function'
         );
