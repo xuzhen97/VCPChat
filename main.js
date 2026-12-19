@@ -2224,6 +2224,7 @@ if (!gotTheLock) {
             readSettings: () => appSettingsManager.readSettings(),
             historyQueue: () => historyMutationQueue,
             agentOps: () => pluginAgentOperationService,
+            registerAdmissionSender: (wc) => topicAdmissionHost?.registerAllowedSender?.(wc) || (() => {}),
         });
 
         ipcMain.on('minimize-to-tray', () => {

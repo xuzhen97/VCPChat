@@ -11,14 +11,25 @@ async function createTopicMessageAdmissionHost({
 }) {
     const pending = new Map();
     const channels = [];
+    const allowedSenders = new Set();
     const sender = () => {
         const win = getMainWindow();
         return win && !win.isDestroyed() && !win.webContents.isDestroyed() ? win.webContents : null;
     };
+    const isDestroyedWc = (wc) => typeof wc?.isDestroyed === 'function' && wc.isDestroyed();
+    const isAuthorizedSender = (wc) => Boolean(wc && !isDestroyedWc(wc) && (wc === sender() || allowedSenders.has(wc)));
+    const broadcast = (channel, data) => {
+        const main = sender();
+        if (main) main.send(channel, data);
+        for (const wc of [...allowedSenders]) {
+            if (!wc || isDestroyedWc(wc)) { allowedSenders.delete(wc); continue; }
+            if (wc !== main) wc.send(channel, data);
+        }
+    };
     const send = (channel, data) => {
         const target = sender();
         if (!target) throw new Error('主聊天窗口不可用');
-        target.send(channel, data);
+        broadcast(channel, data);
     };
     const service = new TopicMessageAdmission({
         validate,
@@ -74,15 +85,14 @@ async function createTopicMessageAdmissionHost({
             });
         },
         publish: entries => {
-            const target = sender();
-            if (target) target.send('topic-admission:changed', entries);
+            broadcast('topic-admission:changed', entries);
         },
         logger,
     });
     await service.initialize();
     const register = (channel, handler) => {
         ipcMain.handle(channel, async (event, ...args) => {
-            if (event.sender !== sender()) return { success: false, code: 'FORBIDDEN' };
+            if (!isAuthorizedSender(event.sender)) return { success: false, code: 'FORBIDDEN' };
             try { return await handler(event, ...args); }
             catch (error) { return { success: false, error: error.message || String(error) }; }
         });
@@ -138,7 +148,13 @@ async function createTopicMessageAdmissionHost({
     });
     return {
         service,
+        registerAllowedSender(wc) {
+            if (!wc) return () => {};
+            allowedSenders.add(wc);
+            return () => { allowedSenders.delete(wc); };
+        },
         async dispose() {
+            allowedSenders.clear();
             for (const request of pending.values()) {
                 clearTimeout(request.timer);
                 request.reject(new Error('Admission host stopped'));
