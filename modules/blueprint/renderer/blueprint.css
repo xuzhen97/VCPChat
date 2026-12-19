@@ -1395,6 +1395,7 @@ body[data-bp-skin="paper"] .bp-drawer-history.chat-messages-container .message-i
     display: flex;
     flex-direction: column;
     gap: 6px;
+    position: relative;
     padding: 10px 12px 8px;
     border-radius: 14px;
     border: 1px solid var(--bp-line-strong);
@@ -3225,4 +3226,47 @@ body[data-bp-skin="paper"] .bp-chip-pack {
     white-space: pre-wrap;
     max-height: 120px;
     overflow-y: auto;
+}
+
+/* —— 节点对话 composer 状态机（对齐 VCPChat 主程序对话框状态模型）—— */
+.bp-vcp-composer-box.has-streaming-reply::before {
+    content: '';
+    position: absolute;
+    inset: -1px;
+    border-radius: 14px;
+    border: 1px solid color-mix(in srgb, var(--bp-accent) 55%, transparent);
+    pointer-events: none;
+    animation: bp-streaming-pulse 2.2s ease-in-out infinite;
+}
+
+.bp-vcp-composer-box.has-parked-stream::before {
+    animation: bp-streaming-parked 1.4s ease-in-out infinite;
+}
+
+@keyframes bp-streaming-pulse {
+    0%, 100% { opacity: 0.35; }
+    50% { opacity: 1; }
+}
+
+@keyframes bp-streaming-parked {
+    0%, 100% { opacity: 0.9; }
+    50% { opacity: 0.15; }
+}
+
+.bp-vcp-send-btn.interrupt-mode {
+    background: var(--bp-st-stop);
+    color: #fff;
+}
+
+.bp-vcp-send-btn.stopping-mode {
+    animation: bp-stopping-blink 0.9s ease-in-out infinite;
+}
+
+@keyframes bp-stopping-blink {
+    0%, 100% { opacity: 0.72; }
+    50% { opacity: 0.38; }
+}
+
+.bp-vcp-send-btn.queue-send-mode {
+    background: var(--bp-accent);
 }

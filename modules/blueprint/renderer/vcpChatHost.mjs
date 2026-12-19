@@ -118,6 +118,10 @@ const CHAT_INDEPENDENT_SCRIPTS = [
     '../../../modules/shared/source-link-helper.js',
 ];
 
+// Composer 状态机图标：语义对齐主程序 mainChatSendOwner 的 INTERRUPT_BUTTON_HTML / 排队发送图标。
+const BLUEPRINT_INTERRUPT_ICON_HTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1.5" fill="currentColor" stroke="none"/></svg>';
+const BLUEPRINT_QUEUE_SEND_ICON_HTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 12.5V3m0 0-3.5 3.5M8 3l3.5 3.5"/><path d="M3 13.5h10" stroke-dasharray="1.6 1.6"/></svg>';
+
 const chatAssetsCache = new WeakMap();
 
 function resolveAssetHref(relPath) {
@@ -385,6 +389,7 @@ export async function createBlueprintChatHost({
     onStartSend = null,
     onLinkClick = null,
     onSelectNode = null,
+    composer = null,
 } = {}) {
     if (!container) throw new TypeError('createBlueprintChatHost requires container');
 
@@ -447,7 +452,10 @@ export async function createBlueprintChatHost({
 
     const renderer = createMessageRenderer({
         streamManager: streamProjection,
-        initializeStreamProjection: false,
+        // 必须让 renderer 自行 attachStreamProjection：composer 状态机与流式渲染都依赖
+        // streamProjection 的 refs（viewAuthority / currentSelectedItemRef 等）。
+        // 传 false 会让活跃流查询永远为空——状态源与主程序脱钩的存量根因。
+        initializeStreamProjection: true,
         enableContextMenu: false,
         enableMiddleClick: false,
         exposeGlobalCommands: false,
@@ -479,10 +487,170 @@ export async function createBlueprintChatHost({
         handleCreateBranch: async () => null,
         messageCommands: {
             handleSendMessage: (text) => onStartSend?.(text),
-            updateSendButtonState() {},
+            updateSendButtonState: () => updateSendButtonState(),
             syncNextUiEmptyStateWithMessages() {},
         },
     });
+
+    // —— Composer 状态机：与 VCPChat 主程序 mainChatSendOwner 状态模型对齐 ——
+    // 状态源是 streamProjection 的活跃流式投影（当前话题流），而非节点任务状态。
+    // 模式：send（空闲）| interrupt（有活跃流，点击中止）| queue-send（活跃流+草稿+聚焦，点击排队发送）；
+    // stopping 为 interrupt 的过渡子态（已发中断请求、等待流收尾确认）。
+    const composerButton = composer?.button || null;
+    const composerCard = composer?.card || null;
+    const composerInput = composer?.input || null;
+    const defaultComposerButtonHtml = composerButton?.innerHTML || '';
+    const PARKED_LIGHT_DELAY_MS = 1500;
+    const stoppingComposerIds = new Set();
+    let composerDisposed = false;
+    let parkedLightTimer = null;
+    let parkedLightKey = '';
+
+    function isComposerContextCurrent(context) {
+        const selected = selectedItemRef.get();
+        const topicId = topicIdRef.get();
+        if (!context || !selected?.id || !topicId) return false;
+        return (context.groupId || context.agentId) === selected.id && context.topicId === topicId;
+    }
+
+    function getComposerProjection() {
+        const messageId = streamProjection?.getActiveStreamingMessageId?.() || null;
+        const context = messageId ? (streamProjection?.getActiveStreamingContext?.() || null) : null;
+        return { messageId, context };
+    }
+
+    function hasComposerDraft() {
+        if (typeof composer?.hasDraft === 'function') return Boolean(composer.hasDraft());
+        return Boolean(composerInput?.value?.trim());
+    }
+
+    function isComposerInputFocused() {
+        if (typeof composer?.isInputFocused === 'function') return Boolean(composer.isInputFocused());
+        if (!composerInput?.ownerDocument) return false;
+        return composerInput.ownerDocument.activeElement === composerInput;
+    }
+
+    function clearParkedLight() {
+        if (parkedLightTimer) {
+            clearTimeout(parkedLightTimer);
+            parkedLightTimer = null;
+        }
+        if (parkedLightKey) {
+            parkedLightKey = '';
+            composerCard?.classList?.remove('has-parked-stream');
+        }
+    }
+
+    function updateComposerFrameActivity(projection = getComposerProjection()) {
+        if (composerDisposed || !composerCard) return;
+        const { messageId, context } = projection;
+        const parked = Boolean(messageId)
+            && isComposerContextCurrent(context)
+            && streamProjection?.isStreamFrameParked?.(messageId) === true;
+        const key = parked ? `${context?.streamOperationId || ''}:${messageId}` : '';
+        if (key === parkedLightKey) return;
+        clearParkedLight();
+        if (!key) return;
+        parkedLightKey = key;
+        parkedLightTimer = setTimeout(() => {
+            parkedLightTimer = null;
+            if (composerDisposed) return;
+            const current = getComposerProjection();
+            if (current.messageId !== messageId || streamProjection?.isStreamFrameParked?.(messageId) !== true) {
+                clearParkedLight();
+                return;
+            }
+            composerCard.classList.add('has-parked-stream');
+        }, PARKED_LIGHT_DELAY_MS);
+    }
+
+    function updateSendButtonState() {
+        if (composerDisposed || !composerButton) return false;
+        const projection = getComposerProjection();
+        updateComposerFrameActivity(projection);
+        const active = projection.messageId && isComposerContextCurrent(projection.context)
+            ? projection
+            : null;
+        if (stoppingComposerIds.size > 0) {
+            for (const id of [...stoppingComposerIds]) {
+                const stillActive = active?.messageId === id
+                    || streamProjection?.isMessageActive?.(id) === true;
+                if (!stillActive) stoppingComposerIds.delete(id);
+            }
+        }
+        composerCard?.classList?.toggle('has-streaming-reply', Boolean(active));
+        const queueSend = Boolean(active && hasComposerDraft() && isComposerInputFocused());
+        const mode = active && !queueSend ? 'interrupt' : 'send';
+        const isStopping = Boolean(mode === 'interrupt' && active && stoppingComposerIds.has(active.messageId));
+        composerButton.dataset.mode = mode;
+        composerButton.dataset.queueSend = String(queueSend);
+        composerButton.dataset.stopping = String(isStopping);
+        composerButton.classList.toggle('interrupt-mode', mode === 'interrupt');
+        composerButton.classList.toggle('stopping-mode', isStopping);
+        composerButton.classList.toggle('queue-send-mode', queueSend);
+        composerButton.setAttribute('aria-busy', String(mode === 'interrupt'));
+        composerButton.innerHTML = mode === 'interrupt'
+            ? BLUEPRINT_INTERRUPT_ICON_HTML
+            : (queueSend ? BLUEPRINT_QUEUE_SEND_ICON_HTML : defaultComposerButtonHtml);
+        composerButton.title = mode === 'interrupt'
+            ? (isStopping ? '正在中止回复…' : '中止回复')
+            : (queueSend ? '回复进行中，点击加入发送队列（点击框外可切回停止）' : '发送 / 启动（Enter）');
+        composerButton.setAttribute('aria-label', mode === 'interrupt'
+            ? (isStopping ? '正在中止回复' : '中止回复')
+            : (queueSend ? '回复进行中，加入发送队列' : '发送消息'));
+        return true;
+    }
+
+    function getComposerMode() {
+        return composerButton?.dataset?.mode || null;
+    }
+
+    async function interruptComposer() {
+        if (composerDisposed) return false;
+        const projection = getComposerProjection();
+        if (!projection.messageId || !isComposerContextCurrent(projection.context)) return false;
+        if (stoppingComposerIds.has(projection.messageId)) return true;
+        stoppingComposerIds.add(projection.messageId);
+        updateSendButtonState();
+        let result = { success: false };
+        try {
+            result = (await composer.onInterrupt?.({ messageId: projection.messageId })) || { success: false };
+        } catch (error) {
+            result = { success: false, error: error?.message || String(error) };
+        }
+        if (composerDisposed) {
+            stoppingComposerIds.delete(projection.messageId);
+            return false;
+        }
+        const stillActive = getComposerProjection().messageId === projection.messageId
+            || streamProjection?.isMessageActive?.(projection.messageId) === true;
+        if (!stillActive || result?.success === false) stoppingComposerIds.delete(projection.messageId);
+        updateSendButtonState();
+        return true;
+    }
+
+    async function handleComposerAction({ onSend = null } = {}) {
+        if (composerDisposed) return false;
+        const projection = getComposerProjection();
+        const hasActive = Boolean(projection.messageId && isComposerContextCurrent(projection.context));
+        const editingDraft = hasComposerDraft() && isComposerInputFocused();
+        if (hasActive && !editingDraft) return interruptComposer();
+        if (typeof onSend === 'function') {
+            await onSend();
+            return true;
+        }
+        onStartSend?.(composerInput?.value?.trim() || '');
+        return true;
+    }
+
+    if (composerInput && typeof composerInput.addEventListener === 'function') {
+        composerInput.addEventListener('focusin', () => {
+            if (!composerDisposed) updateSendButtonState();
+        });
+        composerInput.addEventListener('focusout', () => {
+            if (!composerDisposed) updateSendButtonState();
+        });
+    }
 
     const startedStreamIds = new Set();
     const agentMap = new Map();
@@ -655,6 +823,7 @@ export async function createBlueprintChatHost({
             };
             const el = await appendMessage(placeholder);
             await renderer.startStreamingMessage(placeholder, el);
+            updateSendButtonState();
             return;
         }
 
@@ -671,13 +840,17 @@ export async function createBlueprintChatHost({
             const finishReason = payload.type === 'error' ? 'error' : (payload.aborted ? 'aborted' : (payload.finishReason || 'completed'));
             await renderer.projectStreamTerminal(messageId, finishReason, context);
             startedStreamIds.delete(messageId);
+            updateSendButtonState();
         }
     }
 
     function clear() {
         startedStreamIds.clear();
+        stoppingComposerIds.clear();
+        clearParkedLight();
         historyRef.set([]);
         renderer.clearChat();
+        updateSendButtonState();
     }
 
     return {
@@ -690,6 +863,11 @@ export async function createBlueprintChatHost({
         appendMessage,
         handleStreamEvent,
         clear,
+        updateSendButtonState,
+        getComposerMode,
+        interruptComposer,
+        handleComposerAction,
+        getHistory: () => [...historyRef.get()],
     };
 }
 

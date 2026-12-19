@@ -765,3 +765,215 @@ test('S3.3 重启恢复与单路 Flowlock：preload/index 通道注册、工作�
     const manifest = JSON.parse(fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'feature.json'), 'utf8'));
     assert.ok(manifest.tests.includes('tests/blueprint-recovery.test.mjs'), 'feature.json 应注册 S3.3 恢复单测');
 });
+
+test('vcpChatHost composer 状态机与 VCPChat 主程序对话框状态模型一致', async () => {
+    const dom = new JSDOM(
+        '<!doctype html><html><body>'
+        + '<div class="chat-messages-container" id="chat"></div>'
+        + '<div class="bp-vcp-composer-box" id="box">'
+        + '<textarea id="prompt"></textarea>'
+        + '<button type="button" id="send"><svg viewBox="0 0 16 16"></svg></button>'
+        + '</div></body></html>',
+        { url: 'file:///D:/VCPHub/VCPChat/modules/blueprint/renderer/window.html', pretendToBeVisual: true }
+    );
+    const saved = {
+        window: globalThis.window,
+        document: globalThis.document,
+        Node: globalThis.Node,
+        NodeFilter: globalThis.NodeFilter,
+        HTMLElement: globalThis.HTMLElement,
+        MutationObserver: globalThis.MutationObserver,
+        marked: globalThis.marked,
+        morphdom: globalThis.morphdom,
+        IntersectionObserver: globalThis.IntersectionObserver,
+    };
+    class DummyIntersectionObserver {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+    }
+    dom.window.IntersectionObserver = DummyIntersectionObserver;
+    globalThis.window = dom.window;
+    globalThis.document = dom.window.document;
+    globalThis.Node = dom.window.Node;
+    globalThis.NodeFilter = dom.window.NodeFilter;
+    globalThis.HTMLElement = dom.window.HTMLElement;
+    globalThis.MutationObserver = dom.window.MutationObserver;
+    globalThis.IntersectionObserver = DummyIntersectionObserver;
+    globalThis.marked = marked;
+    globalThis.morphdom = morphdom;
+
+    try {
+        const container = dom.window.document.getElementById('chat');
+        const button = dom.window.document.getElementById('send');
+        const box = dom.window.document.getElementById('box');
+        const input = dom.window.document.getElementById('prompt');
+        const interrupts = [];
+        const sends = [];
+        const host = await createBlueprintChatHost({
+            container,
+            rawApi: {
+                async getEmoticonLibrary() { return []; },
+            },
+            onStartSend: (text) => sends.push(text),
+            composer: {
+                button,
+                card: box,
+                input,
+                onInterrupt: async (payload) => {
+                    interrupts.push(payload);
+                    return { success: true };
+                },
+            },
+        });
+        host.setScope({ agent: { id: 'agent_1', name: '主美' }, topicId: 'topic_1' });
+        host.updateSendButtonState();
+
+        // 1) 空闲 → send 态
+        assert.equal(button.dataset.mode, 'send');
+        assert.equal(button.getAttribute('aria-busy'), 'false');
+        assert.equal(button.dataset.queueSend, 'false');
+
+        // 2) 流开始 → interrupt 态（aria-busy + title 同步）
+        const streamContext = { agentId: 'agent_1', agentName: '主美', topicId: 'topic_1', itemType: 'agent' };
+        await host.handleStreamEvent({ type: 'start', messageId: 'msg_1', context: streamContext });
+        assert.equal(button.dataset.mode, 'interrupt');
+        assert.equal(button.getAttribute('aria-busy'), 'true');
+        assert.equal(button.dataset.stopping, 'false');
+        assert.match(button.title, /中止/);
+        assert.ok(box.classList.contains('has-streaming-reply'));
+
+        // 3) interrupt() → stopping 过渡态 + onInterrupt 回调
+        await host.interruptComposer();
+        assert.equal(interrupts.length, 1);
+        assert.equal(interrupts[0].messageId, 'msg_1');
+        assert.equal(button.dataset.stopping, 'true');
+        assert.match(button.title, /正在中止/);
+
+        // 4) 流 aborted 收尾 → 解除 stopping，回到 send
+        await host.handleStreamEvent({ type: 'end', messageId: 'msg_1', aborted: true, context: streamContext });
+        assert.equal(button.dataset.mode, 'send');
+        assert.equal(button.dataset.stopping, 'false');
+        assert.equal(button.getAttribute('aria-busy'), 'false');
+        assert.ok(!box.classList.contains('has-streaming-reply'));
+
+        // 5) queue-send：活跃流 + 草稿 + 输入框聚焦 → 点击走发送（后端 admission 排队）
+        await host.handleStreamEvent({ type: 'start', messageId: 'msg_2', context: streamContext });
+        input.value = '继续推进制品 B';
+        input.focus();
+        host.updateSendButtonState();
+        assert.equal(button.dataset.mode, 'send');
+        assert.equal(button.dataset.queueSend, 'true');
+        assert.ok(button.classList.contains('queue-send-mode'));
+        await host.handleComposerAction();
+        assert.deepEqual(sends, ['继续推进制品 B']);
+        assert.equal(interrupts.length, 1); // 未误触发中断
+
+        // 6) 流收尾后回到 send 态
+        await host.handleStreamEvent({ type: 'end', messageId: 'msg_2', context: streamContext });
+        assert.equal(button.dataset.mode, 'send');
+        assert.equal(button.dataset.queueSend, 'false');
+    } finally {
+        globalThis.window = saved.window;
+        globalThis.document = saved.document;
+        globalThis.Node = saved.Node;
+        globalThis.NodeFilter = saved.NodeFilter;
+        globalThis.HTMLElement = saved.HTMLElement;
+        globalThis.MutationObserver = saved.MutationObserver;
+        globalThis.IntersectionObserver = saved.IntersectionObserver;
+        globalThis.marked = saved.marked;
+        globalThis.morphdom = saved.morphdom;
+    }
+});
+test('vcpChatHost 流式 chunk 逐帧上屏：data 事件即时增长 DOM 文本，end 后定稿', async () => {
+    const dom = new JSDOM(
+        '<!doctype html><html><body><div class="chat-messages-container" id="chat"></div></body></html>',
+        { url: 'file:///D:/VCPHub/VCPChat/modules/blueprint/renderer/window.html', pretendToBeVisual: true }
+    );
+    const saved = {
+        window: globalThis.window,
+        document: globalThis.document,
+        Node: globalThis.Node,
+        NodeFilter: globalThis.NodeFilter,
+        HTMLElement: globalThis.HTMLElement,
+        MutationObserver: globalThis.MutationObserver,
+        marked: globalThis.marked,
+        morphdom: globalThis.morphdom,
+        IntersectionObserver: globalThis.IntersectionObserver,
+    };
+    class DummyIntersectionObserver {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+    }
+    dom.window.IntersectionObserver = DummyIntersectionObserver;
+    globalThis.window = dom.window;
+    globalThis.document = dom.window.document;
+    globalThis.Node = dom.window.Node;
+    globalThis.NodeFilter = dom.window.NodeFilter;
+    globalThis.HTMLElement = dom.window.HTMLElement;
+    globalThis.MutationObserver = dom.window.MutationObserver;
+    globalThis.IntersectionObserver = DummyIntersectionObserver;
+    globalThis.marked = marked;
+    globalThis.morphdom = morphdom;
+
+    const flushFrames = async (rounds = 6) => {
+        for (let i = 0; i < rounds; i += 1) {
+            await new Promise((resolve) => dom.window.requestAnimationFrame(() => resolve()));
+        }
+    };
+    const readStreamText = () => {
+        const el = dom.window.document.querySelector('.message-item[data-message-id="msg_stream_1"] .md-content');
+        return el ? el.textContent.replace(/\s+/g, ' ').trim() : '';
+    };
+
+    try {
+        const container = dom.window.document.getElementById('chat');
+        const host = await createBlueprintChatHost({
+            container,
+            rawApi: { async getEmoticonLibrary() { return []; } },
+        });
+        host.setScope({ agent: { id: 'agent_1', name: '主美' }, topicId: 'topic_1' });
+        const streamContext = { agentId: 'agent_1', agentName: '主美', topicId: 'topic_1', itemType: 'agent' };
+
+        await host.handleStreamEvent({ type: 'start', messageId: 'msg_stream_1', context: streamContext });
+        await host.handleStreamEvent({
+            type: 'data',
+            messageId: 'msg_stream_1',
+            chunk: { choices: [{ delta: { content: '第一段' } }] },
+            context: streamContext,
+        });
+        await flushFrames();
+        const afterFirst = readStreamText();
+        assert.match(afterFirst, /第一段/, '首个 chunk 后 DOM 应已渲染部分文本（真流式）');
+        assert.ok(!afterFirst.includes('第二段'), '第二个 chunk 未发送前不应泄露后续内容');
+
+        await host.handleStreamEvent({
+            type: 'data',
+            messageId: 'msg_stream_1',
+            chunk: { choices: [{ delta: { content: '第二段' } }] },
+            context: streamContext,
+        });
+        await flushFrames();
+        const afterSecond = readStreamText();
+        assert.match(afterSecond, /第一段.*第二段/, '第二个 chunk 后 DOM 文本应连续增长');
+
+        await host.handleStreamEvent({ type: 'end', messageId: 'msg_stream_1', context: streamContext });
+        await flushFrames();
+        const finalized = readStreamText();
+        assert.match(finalized, /第一段.*第二段/, 'end 后终态文本定稿');
+        const history = host.getHistory();
+        const stored = Array.isArray(history) ? history.find((m) => m?.id === 'msg_stream_1') : null;
+        assert.ok(stored && String(stored.content || '').includes('第一段'), 'end 后完整内容应写回 history');
+    } finally {
+        globalThis.window = saved.window;
+        globalThis.document = saved.document;
+        globalThis.Node = saved.Node;
+        globalThis.NodeFilter = saved.NodeFilter;
+        globalThis.HTMLElement = saved.HTMLElement;
+        globalThis.MutationObserver = saved.MutationObserver;
+        globalThis.IntersectionObserver = saved.IntersectionObserver;
+        globalThis.marked = saved.marked;
+        globalThis.morphdom = saved.morphdom;
+    }
+});
