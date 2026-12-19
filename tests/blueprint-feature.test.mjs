@@ -1056,3 +1056,39 @@ test('createBlueprintChatHost.renderMessages 清理不属于历史的孤儿气�
         dom.window.close();
     }
 });
+
+test('chat:history-written 钩子：nodeRunner.onHistoryWritten 仅对已登记蓝图话题派发 history-updated，非蓝图话题零广播', async () => {
+    const { createHostHooks } = require('../modules/hostHooks.js');
+    const { createNodeRunner } = require('../modules/blueprint/nodeRunner.js');
+    const hooks = createHostHooks();
+    const emitted = [];
+    const runner = createNodeRunner({
+        projectStore: {},
+        emitEvent: (ev) => emitted.push(ev),
+    });
+    runner.syncWork({
+        id: 'work_sync_1',
+        workspace: { id: 'ws1', path: '/tmp/ws1' },
+        nodes: [{ id: 'node_a', code: 'N1', name: 'A', nodeType: 'internal', agentId: 'agent_1', agentName: 'A', topicId: 'topic_bp_1' }],
+    });
+    const off = hooks.on('chat:history-written', (written) => runner.onHistoryWritten(written));
+    try {
+        // 非蓝图话题：零广播
+        hooks.emit('chat:history-written', { itemId: 'agent_1', itemType: 'agent', topicId: 'topic_other' });
+        assert.equal(emitted.length, 0);
+        // Agent 不匹配：零广播
+        hooks.emit('chat:history-written', { itemId: 'agent_other', itemType: 'agent', topicId: 'topic_bp_1' });
+        assert.equal(emitted.length, 0);
+        // 命中蓝图话题：精准派发 history-updated
+        hooks.emit('chat:history-written', { itemId: 'agent_1', itemType: 'agent', topicId: 'topic_bp_1' });
+        assert.equal(emitted.length, 1);
+        assert.deepEqual(emitted[0], {
+            type: 'history-updated',
+            workId: 'work_sync_1',
+            nodeId: 'node_a',
+            topicId: 'topic_bp_1',
+        });
+    } finally {
+        off();
+    }
+});

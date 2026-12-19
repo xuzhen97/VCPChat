@@ -1393,6 +1393,7 @@ if (!gotTheLock) {
                     groupDir: GROUP_DIR,
                     ...written,
                 });
+                hostHooks.emit('chat:history-written', written);
             },
             fileWatcher,
             logger: console
