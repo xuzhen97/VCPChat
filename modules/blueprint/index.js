@@ -381,8 +381,13 @@ function register(host) {
     ));
     const offHistoryWrittenHook = host.hooks?.on?.('chat:history-written', (written) => {
         nodeRunner.onHistoryWritten(written);
+        // 流式进行中禁止刷新嵌入视图：syncHistoryFromFile 的增量 DOM 更新会与活跃流投影竞态，
+        // 打断后 terminal 无法收尾（气泡永久卡在流式态）。流结束后终稿落盘会再次触发刷新。
+        const embedStreamBusy = typeof nodeRunner.getActiveMessageId === 'function'
+            && Boolean(nodeRunner.getActiveMessageId(written?.topicId));
         if (embedChatReady && embedChatView && !embedChatView.webContents.isDestroyed() && pendingEmbedScope
-            && written?.itemId === pendingEmbedScope.agentId && written?.topicId === pendingEmbedScope.topicId) {
+            && written?.itemId === pendingEmbedScope.agentId && written?.topicId === pendingEmbedScope.topicId
+            && !embedStreamBusy) {
             embedChatView.webContents.send(EMBED_SWITCH_TOPIC, { ...pendingEmbedScope, refresh: true });
         }
     });

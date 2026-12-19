@@ -1057,6 +1057,87 @@ test('createBlueprintChatHost.renderMessages 清理不属于历史的孤儿气�
     }
 });
 
+test('createBlueprintChatHost N10：hasActiveStream 生命周期 + 流中重载竞态后 end 收尾自洽', async () => {
+    const dom = new JSDOM(
+        '<!doctype html><html><body><div class="chat-messages-container" id="chat"></div></body></html>',
+        { url: 'file:///D:/VCPHub/VCPChat/modules/blueprint/renderer/window.html', pretendToBeVisual: true }
+    );
+    const saved = {
+        window: globalThis.window, document: globalThis.document, Node: globalThis.Node,
+        NodeFilter: globalThis.NodeFilter, HTMLElement: globalThis.HTMLElement,
+        MutationObserver: globalThis.MutationObserver, marked: globalThis.marked, morphdom: globalThis.morphdom,
+    };
+    class DummyIntersectionObserver { observe() {} unobserve() {} disconnect() {} }
+    dom.window.IntersectionObserver = DummyIntersectionObserver;
+    globalThis.window = dom.window;
+    globalThis.document = dom.window.document;
+    globalThis.Node = dom.window.Node;
+    globalThis.NodeFilter = dom.window.NodeFilter;
+    globalThis.HTMLElement = dom.window.HTMLElement;
+    globalThis.MutationObserver = dom.window.MutationObserver;
+    globalThis.IntersectionObserver = DummyIntersectionObserver;
+    globalThis.marked = marked;
+    globalThis.morphdom = morphdom;
+
+    const flushFrames = async (rounds = 6) => {
+        for (let i = 0; i < rounds; i += 1) {
+            await new Promise((resolve) => dom.window.requestAnimationFrame(() => resolve()));
+        }
+    };
+
+    try {
+        const container = dom.window.document.getElementById('chat');
+        const host = await createBlueprintChatHost({
+            container,
+            rawApi: { async getEmoticonLibrary() { return []; } },
+        });
+        host.setScope({ agent: { id: 'agent_1', name: '主美' }, topicId: 'topic_1' });
+        const streamContext = { agentId: 'agent_1', agentName: '主美', topicId: 'topic_1', itemType: 'agent' };
+
+        // 1) hasActiveStream 生命周期：空闲 false → start true → end false
+        assert.equal(host.hasActiveStream(), false, '空闲时不应有活跃流');
+        await host.handleStreamEvent({ type: 'start', messageId: 'm10a', context: streamContext });
+        assert.equal(host.hasActiveStream(), true, 'start 后应有活跃流');
+        await host.handleStreamEvent({ type: 'end', messageId: 'm10a', context: streamContext });
+        await flushFrames();
+        assert.equal(host.hasActiveStream(), false, 'end 收尾后活跃流应清空');
+        const doneBubble = dom.window.document.querySelector('.message-item[data-message-id="m10a"]');
+        assert.ok(doneBubble, '正常收尾后终态气泡保留');
+        assert.ok(!doneBubble.classList.contains('streaming') && !doneBubble.classList.contains('thinking'),
+            '正常收尾后不应残留流式/思考态 class');
+
+        // 2) end 事件在消息从未 start 时到达（start 被抽屉收起丢弃的场景）：
+        //    terminal 走初始化缺失路径，不得冒泡异常
+        await host.handleStreamEvent({ type: 'end', messageId: 'm10_missing', context: streamContext });
+        assert.equal(host.hasActiveStream(), false, '幽灵 end 处理后不应残留活跃流状态');
+
+        // 3) 真实竞态模拟：流进行中全量重渲染（流中刷新打断），end 到达后必须正常收尾：
+        //    气泡脱离流式态、活跃流状态清空——修复前此处 terminal 会因竞态失效卡死
+        await host.handleStreamEvent({ type: 'start', messageId: 'm10c', context: streamContext });
+        await host.handleStreamEvent({
+            type: 'data', messageId: 'm10c',
+            chunk: { choices: [{ delta: { content: '竞态中的回复' } }] }, context: streamContext,
+        });
+        await flushFrames();
+        await host.renderMessages([]);
+        await flushFrames();
+        await host.handleStreamEvent({ type: 'end', messageId: 'm10c', context: streamContext });
+        await new Promise((resolve) => setTimeout(resolve, 1800));
+        const afterC = dom.window.document.querySelector('.message-item[data-message-id="m10c"]');
+        if (afterC) {
+            assert.ok(!afterC.classList.contains('streaming') && !afterC.classList.contains('thinking'),
+                '竞态收尾后气泡必须脱离流式态（正常收尾或被兑底清扫）');
+        }
+        assert.equal(host.hasActiveStream(), false, '竞态收尾后活跃流状态必须清空');
+    } finally {
+        for (const [k, v] of Object.entries(saved)) {
+            if (v === undefined) delete globalThis[k];
+            else globalThis[k] = v;
+        }
+        dom.window.close();
+    }
+});
+
 test('chat:history-written 钩子：nodeRunner.onHistoryWritten 仅对已登记蓝图话题派发 history-updated，非蓝图话题零广播', async () => {
     const { createHostHooks } = require('../modules/hostHooks.js');
     const { createNodeRunner } = require('../modules/blueprint/nodeRunner.js');

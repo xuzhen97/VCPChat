@@ -4721,7 +4721,8 @@ function wireBlueprintEvents() {
                     const task = chatHost
                         ? chatHost.handleStreamEvent?.(event.payload)
                         : ensureChatHost().then((host) => host?.handleStreamEvent?.(event.payload));
-                    void task;
+                    // 渲染链异常不能静默吞掉：end 收尾失败会让气泡永久卡在流式态。
+                    Promise.resolve(task).catch((error) => console.warn('[Blueprint] stream event handling failed:', error?.message || error));
                 }
                 return;
             }
@@ -4730,7 +4731,9 @@ function wireBlueprintEvents() {
             }
             if (event.type === 'history-updated') {
                 if (event.nodeId === selectedNodeId && !$('bp-drawer').hidden) {
-                    if (chatHost?.getComposerMode?.() === 'interrupt') return;
+                    // 活跃流进行中禁止全量重载：chatHost.clear 会清掉流式投影状态，后续 chunk 补建
+                    // 与 terminal 收尾竞态失效（气泡永久卡流式态）。流结束后 turn-persisted 会强制刷新。
+                    if (chatHost?.hasActiveStream?.() === true || chatHost?.getComposerMode?.() === 'interrupt') return;
                     void openNodeDrawer({ forceReload: true });
                 }
                 return;
