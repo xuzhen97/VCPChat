@@ -105,6 +105,9 @@ const GET_FILE_BASE64 = 'blueprint:get-file-base64';
 const GET_ORIGINAL_MESSAGE = 'blueprint:get-original-message';
 const OPEN_EXTERNAL_URL = 'blueprint:open-external-url';
 const MARK_TOPIC_READ = 'blueprint:mark-topic-read';
+const EMBED_SYNC = 'blueprint:embed-sync';
+const EMBED_READY = 'blueprint:embed-ready';
+const EMBED_SWITCH_TOPIC = 'blueprint:embed-switch-topic';
 const EVENT_CHANNEL = 'blueprint:event';
 
 const WINDOW_FILE = path.join(__dirname, 'renderer', 'window.html');
@@ -219,9 +222,12 @@ async function storeOrReferenceAttachment({
 }
 
 function register(host) {
-    const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron');
+    const { app, BrowserWindow, WebContentsView, dialog, ipcMain, shell } = require('electron');
     const { PRELOAD_ROLES, resolveAppPreload } = require('../services/preloadPaths');
     let blueprintWindow = null;
+    let embedChatView = null;
+    let embedChatReady = false;
+    let pendingEmbedScope = null; // { agentId, topicId }
     let activeWorkRef = null; // { workspacePath, workId }
     const MODELS_CACHE_TTL_MS = 60 * 1000;
     let modelsCache = { url: '', models: [], fetchedAt: 0 };
@@ -422,8 +428,100 @@ function register(host) {
         });
         win.loadFile(WINDOW_FILE);
         win.once('ready-to-show', () => { if (!win.isDestroyed()) win.show(); });
-        win.on('closed', () => { if (blueprintWindow === win) blueprintWindow = null; });
+        win.on('closed', () => {
+            destroyEmbedChatView();
+            if (blueprintWindow === win) blueprintWindow = null;
+        });
     }
+
+    function destroyEmbedChatView() {
+        const view = embedChatView;
+        embedChatView = null;
+        embedChatReady = false;
+        pendingEmbedScope = null;
+        if (!view) return;
+        try {
+            if (blueprintWindow && !blueprintWindow.isDestroyed()) {
+                blueprintWindow.contentView?.removeChildView?.(view);
+            }
+        } catch { /* ignore */ }
+        try {
+            if (view.webContents && !view.webContents.isDestroyed()) {
+                view.webContents.close?.();
+            }
+        } catch { /* ignore */ }
+    }
+
+    function ensureEmbedChatView() {
+        if (!blueprintWindow || blueprintWindow.isDestroyed() || typeof WebContentsView !== 'function') return null;
+        if (embedChatView && !embedChatView.webContents.isDestroyed()) return embedChatView;
+        const view = new WebContentsView({
+            webPreferences: {
+                preload: resolveAppPreload(app.getAppPath(), PRELOAD_ROLES.CHAT),
+                sandbox: false,
+                contextIsolation: true,
+                nodeIntegration: false,
+            },
+        });
+        embedChatView = view;
+        embedChatReady = false;
+        blueprintWindow.contentView.addChildView(view);
+        view.setVisible?.(false);
+        view.setBounds({ x: 0, y: 0, width: 0, height: 0 });
+        view.webContents.loadFile(path.join(host.projectRoot, 'main.html'), {
+            query: { embed: 'blueprint' },
+        }).catch((err) => {
+            console.warn('[BlueprintEmbed] loadFile main.html failed:', err?.message || err);
+        });
+        return view;
+    }
+
+    handleChannel(EMBED_READY, (event) => {
+        if (!embedChatView || embedChatView.webContents.isDestroyed() || event?.sender !== embedChatView.webContents) {
+            return { success: false };
+        }
+        embedChatReady = true;
+        if (pendingEmbedScope) {
+            embedChatView.webContents.send(EMBED_SWITCH_TOPIC, pendingEmbedScope);
+        }
+        return { success: true };
+    });
+
+    handleChannel(EMBED_SYNC, guardBlueprint(async (payload = {}) => {
+        const visible = Boolean(payload?.visible);
+        if (!visible) {
+            if (embedChatView && !embedChatView.webContents.isDestroyed()) {
+                embedChatView.setVisible?.(false);
+                embedChatView.setBounds({ x: 0, y: 0, width: 0, height: 0 });
+            }
+            return { success: true, visible: false };
+        }
+        const view = ensureEmbedChatView();
+        if (!view) return { success: false, message: 'WebContentsView 不可用' };
+        const raw = payload?.bounds || {};
+        const x = Math.max(0, Math.round(Number(raw.x) || 0));
+        const y = Math.max(0, Math.round(Number(raw.y) || 0));
+        const width = Math.max(0, Math.round(Number(raw.width) || 0));
+        const height = Math.max(0, Math.round(Number(raw.height) || 0));
+        if (width < 40 || height < 40) {
+            view.setVisible?.(false);
+            return { success: true, visible: false };
+        }
+        view.setBounds({ x, y, width, height });
+        view.setVisible?.(true);
+        const agentId = typeof payload?.agentId === 'string' ? payload.agentId.trim() : '';
+        const topicId = typeof payload?.topicId === 'string' ? payload.topicId.trim() : '';
+        if (agentId && topicId) {
+            const changed = !pendingEmbedScope
+                || pendingEmbedScope.agentId !== agentId
+                || pendingEmbedScope.topicId !== topicId;
+            pendingEmbedScope = { agentId, topicId };
+            if (embedChatReady && changed) {
+                view.webContents.send(EMBED_SWITCH_TOPIC, pendingEmbedScope);
+            }
+        }
+        return { success: true, visible: true };
+    }));
 
     handleChannel(OPEN, (event) => {
         if (!isMainFrameOf(host.mainWindow, event)) return { success: false };
@@ -1658,6 +1756,7 @@ function register(host) {
                 ipcMain.removeHandler(channel);
             }
             if (blueprintWindow && !blueprintWindow.isDestroyed()) blueprintWindow.close();
+            destroyEmbedChatView();
         },
     };
 }

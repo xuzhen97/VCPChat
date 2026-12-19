@@ -83,5 +83,9 @@ module.exports = {
         blueprintMainBridgeReady: invoke('blueprint:main-bridge-ready').roles('chat'),
         blueprintMainBridgeReply: invoke('blueprint:main-bridge-reply', 'requestId', 'result').roles('chat'),
         onBlueprintMainBridgeCommand: on('blueprint:main-bridge-command').roles('chat'),
+        // 路线 A 嵌入真身（main.html?embed=blueprint）：蓝图窗口同步矩形与话题、嵌入视图就绪与切话题
+        blueprintEmbedSync: invoke('blueprint:embed-sync', 'payload').roles('utility'),
+        blueprintEmbedReady: invoke('blueprint:embed-ready').roles('chat'),
+        onBlueprintEmbedSwitchTopic: on('blueprint:embed-switch-topic').roles('chat'),
     },
 };

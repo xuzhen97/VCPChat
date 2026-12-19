@@ -1,0 +1,27 @@
+/* 蓝图工作台嵌入模式（main.html?embed=blueprint）
+ * 仅在 body[data-embed-mode="blueprint"] 生效，对主窗口 100% 零影响。
+ * 隐藏顶栏、左侧栏、右侧栏、启动台等外围壳，只保留原生聊天区（消息流 + 原生输入框 + 原生菜单/主题）。
+ */
+body[data-embed-mode="blueprint"] .next-ui-topbar,
+body[data-embed-mode="blueprint"] .next-ui-launchpad,
+body[data-embed-mode="blueprint"] .container > .sidebar,
+body[data-embed-mode="blueprint"] .container > .resizer,
+body[data-embed-mode="blueprint"] .vcp-side-pane,
+body[data-embed-mode="blueprint"] .chat-header {
+    display: none !important;
+}
+
+body[data-embed-mode="blueprint"] .container {
+    top: 0 !important;
+    height: 100vh !important;
+    padding: 0 !important;
+}
+
+body[data-embed-mode="blueprint"] .next-ui-main-panel,
+body[data-embed-mode="blueprint"] .next-ui-main-panel > .main-content {
+    width: 100% !important;
+    max-width: 100% !important;
+    height: 100% !important;
+    margin: 0 !important;
+    border-radius: 0 !important;
+}

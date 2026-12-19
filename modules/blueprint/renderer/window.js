@@ -108,6 +108,79 @@ let activeArtSubtab = 'grid'; // 'grid' | 'tree' | 'manage'
 let activePreviewRelPath = '';
 let activeChatSpeakerFilter = 'all';
 let workspaceFilesCache = { workspacePath: '', files: [], truncated: false, loadedAt: 0, loading: false };
+let embedSyncRaf = 0;
+
+function hasOpenModalDialog() {
+    return Boolean(document.querySelector('dialog[open]'));
+}
+
+function syncEmbeddedChatView() {
+    if (typeof api?.blueprintEmbedSync !== 'function') return;
+    const drawer = $('bp-drawer');
+    const chatPane = $('bp-pane-chat');
+    const studioView = $('bp-studio-view');
+    const node = activeWork?.nodes?.find((n) => n && n.id === selectedNodeId) || null;
+    const isInternal = Boolean(node && node.nodeType !== 'external' && node.agentId && node.topicId);
+    const shouldShow = Boolean(
+        isInternal
+        && activeWork
+        && studioView && !studioView.hidden
+        && drawer && !drawer.hidden
+        && chatPane && !chatPane.hidden
+        && activeDrawerTab === 'chat'
+        && !drawerCollapsed
+        && !hasOpenModalDialog()
+    );
+    if (!shouldShow) {
+        void api.blueprintEmbedSync({ visible: false }).catch(() => {});
+        return;
+    }
+    const rect = chatPane.getBoundingClientRect();
+    void api.blueprintEmbedSync({
+        visible: true,
+        agentId: node.agentId,
+        topicId: node.topicId,
+        bounds: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
+    }).catch(() => {});
+}
+
+function scheduleEmbedChatSync() {
+    if (embedSyncRaf) return;
+    embedSyncRaf = requestAnimationFrame(() => {
+        embedSyncRaf = 0;
+        syncEmbeddedChatView();
+    });
+}
+
+function wireEmbeddedChatViewObservers() {
+    if (typeof api?.blueprintEmbedSync !== 'function') return () => {};
+    const chatPane = $('bp-pane-chat');
+    const ro = (typeof ResizeObserver === 'function' && chatPane)
+        ? new ResizeObserver(() => scheduleEmbedChatSync())
+        : null;
+    if (ro && chatPane) ro.observe(chatPane);
+    const onResize = () => scheduleEmbedChatSync();
+    window.addEventListener('resize', onResize);
+    // 监听任意 <dialog> 的 open 属性变化，弹窗打开时自动隐藏原生 WebContentsView 防止遮挡
+    const mo = typeof MutationObserver === 'function'
+        ? new MutationObserver(() => scheduleEmbedChatSync())
+        : null;
+    if (mo) {
+        document.querySelectorAll('dialog').forEach((dlg) => {
+            mo.observe(dlg, { attributes: true, attributeFilter: ['open'] });
+        });
+    }
+    return () => {
+        ro?.disconnect?.();
+        mo?.disconnect?.();
+        window.removeEventListener('resize', onResize);
+        if (embedSyncRaf) {
+            cancelAnimationFrame(embedSyncRaf);
+            embedSyncRaf = 0;
+        }
+        void api.blueprintEmbedSync({ visible: false }).catch(() => {});
+    };
+}
 
 function syncRailCollapseUI() {
     const drawer = $('bp-drawer');
@@ -128,6 +201,7 @@ function syncRailCollapseUI() {
             ? '<svg viewBox="0 0 18 18" aria-hidden="true"><rect x="2.5" y="3" width="13" height="12" rx="1.2"/><path d="M6.8 3v12M9.6 7l2 2-2 2"/></svg>'
             : '<svg viewBox="0 0 18 18" aria-hidden="true"><rect x="2.5" y="3" width="13" height="12" rx="1.2"/><path d="M6.8 3v12M11.6 7l-2 2 2 2"/></svg>';
     }
+    scheduleEmbedChatSync();
 }
 
 function setDrawerCollapsed(collapsed) {
@@ -1633,6 +1707,7 @@ function setDrawerTab(tabName) {
     if (activeDrawerTab === 'packs') {
         renderDrawerPacks();
     }
+    scheduleEmbedChatSync();
     if (activeDrawerTab === 'artifacts' && activeWork?.workspace?.path) {
         if (workspaceFilesCache.workspacePath !== activeWork.workspace.path
             || !workspaceFilesCache.loadedAt
@@ -3297,6 +3372,7 @@ async function openNodeDrawer({ forceReload = false } = {}) {
     }
 
     syncDrawerHeader(node, idx);
+    scheduleEmbedChatSync();
 
     const listEl = $('bp-history-list');
     if (!forceReload && !scopeChanged && listEl?.children?.length > 0 && node.status === 'running') {
@@ -4615,11 +4691,13 @@ async function bootstrap() {
     wireWindowControls();
     const disposeTheme = wireTheme();
     const disposeEvents = wireBlueprintEvents();
+    const disposeEmbedView = wireEmbeddedChatViewObservers();
     wireCanvasPanZoom();
     wireDrawerResizer();
     wireActions();
     window.addEventListener('pagehide', () => {
         attachmentCtrl?.dispose?.();
+        disposeEmbedView();
         disposeEvents();
         disposeTheme();
     }, { once: true });
