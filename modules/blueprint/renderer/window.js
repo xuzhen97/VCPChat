@@ -4526,6 +4526,13 @@ function wireBlueprintEvents() {
             if (event.type === 'stream-delta') {
                 return;
             }
+            if (event.type === 'history-updated') {
+                if (event.nodeId === selectedNodeId && !$('bp-drawer').hidden) {
+                    if (chatHost?.getComposerMode?.() === 'interrupt') return;
+                    void openNodeDrawer({ forceReload: true });
+                }
+                return;
+            }
             if (event.state) {
                 activeWork = event.state;
                 renderCanvasNodes();

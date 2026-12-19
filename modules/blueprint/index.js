@@ -355,6 +355,9 @@ function register(host) {
     const offFullResponseHook = host.hooks?.on?.('chat:full-response', (messageId, context, response) => (
         nodeRunner.onFullResponse(messageId, context, response)
     ));
+    const offHistoryWrittenHook = host.hooks?.on?.('chat:history-written', (written) => (
+        nodeRunner.onHistoryWritten(written)
+    ));
 
     const registeredChannels = [];
     const handleChannel = (channel, fn) => {
@@ -1639,6 +1642,7 @@ function register(host) {
             if (typeof offStartHook === 'function') offStartHook();
             if (typeof offStreamHook === 'function') offStreamHook();
             if (typeof offFullResponseHook === 'function') offFullResponseHook();
+            if (typeof offHistoryWrittenHook === 'function') offHistoryWrittenHook();
             if (globalThis[BLUEPRINT_CONTROLLER_BRIDGE_SYMBOL] === controllerBridge) {
                 delete globalThis[BLUEPRINT_CONTROLLER_BRIDGE_SYMBOL];
             }

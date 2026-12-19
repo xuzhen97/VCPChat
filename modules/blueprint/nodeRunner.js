@@ -1758,6 +1758,18 @@ function createNodeRunner({
         }
     }
 
+    function onHistoryWritten(written) {
+        if (!written?.topicId || !written?.itemId) return;
+        const entry = topicIndex.get(written.topicId);
+        if (!entry || entry.agentId !== written.itemId) return;
+        emitEvent({
+            type: 'history-updated',
+            workId: entry.workId,
+            nodeId: entry.nodeId,
+            topicId: written.topicId,
+        });
+    }
+
     function onFullResponse(messageId, context, response) {
         if (!context?.topicId || !context?.agentId) return;
         if (messageId && localOverrideMessageIds.has(messageId)) return;
@@ -3383,6 +3395,7 @@ function createNodeRunner({
         onRequestStart,
         onStreamPayload,
         onFullResponse,
+        onHistoryWritten,
         onTurnPersisted,
         executeToolCommand,
         getActiveMessageId: (topicId) => activeMessageIds.get(topicId) || null,

@@ -17,6 +17,7 @@ const HOOKS = Object.freeze({
     'chat:request-start': 'emit', // (messageId, context)
     'chat:stream-payload': 'emit', // (payload) 流式事件；用户中止时收尾为 { type: 'end', aborted: true }
     'chat:full-response': 'emit', // (messageId, context, response) 非流式回复
+    'chat:history-written': 'emit', // (written) 话题历史落盘完成（来自 HistoryMutationQueue.onHistoryWritten）
     // 分布式服务器上的工具调用成功了
     'tools:result': 'emit', // (toolName, toolArgs, result)
     // 删除助手目录之前
