@@ -216,6 +216,36 @@ async function computeFileDigest(absPath) {
     }
 }
 
+function normalizeDescriptionAttachments(raw) {
+    if (!Array.isArray(raw)) return [];
+    const list = [];
+    for (const item of raw) {
+        if (!item || typeof item !== 'object') continue;
+        const src = typeof item.src === 'string'
+            ? item.src.trim()
+            : (typeof item.localPath === 'string' ? item.localPath.trim() : '');
+        const name = typeof item.name === 'string'
+            ? item.name.trim()
+            : (typeof item.originalName === 'string' ? item.originalName.trim() : '');
+        if (!src && !name) continue;
+        const normalized = {
+            type: typeof item.type === 'string' && item.type.trim() ? item.type.trim() : 'application/octet-stream',
+            src,
+            name: name || '未命名附件',
+            size: Number.isFinite(Number(item.size)) ? Math.max(0, Number(item.size)) : 0,
+        };
+        if (item.isLiveReference === true) normalized.isLiveReference = true;
+        if (typeof item._clientEditUid === 'string' && item._clientEditUid.trim()) {
+            normalized._clientEditUid = item._clientEditUid.trim();
+        }
+        if (item._fileManagerData && typeof item._fileManagerData === 'object') {
+            normalized._fileManagerData = { ...item._fileManagerData };
+        }
+        list.push(normalized);
+    }
+    return list;
+}
+
 function makeRootNode(raw, now) {
     const ct = raw.controlTopic;
     return {
@@ -228,6 +258,7 @@ function makeRootNode(raw, now) {
         external: null,
         name: raw.name || '总控入口',
         description: raw.goal || '总控入口节点：统筹目标、拆解分工与汇总回执',
+        descriptionAttachments: normalizeDescriptionAttachments(raw.descriptionAttachments),
         parentId: null,
         order: 0,
         agentId: ct.agentId,
@@ -319,6 +350,7 @@ function normalizeWorkState(raw, resolvedWorkspacePath) {
         node.skillIds = Array.isArray(node.skillIds)
             ? [...new Set(node.skillIds.filter((s) => typeof s === 'string' && s.trim()).map((s) => s.trim()))]
             : [];
+        node.descriptionAttachments = normalizeDescriptionAttachments(node.descriptionAttachments);
     }
 
     const rawArtifacts = Array.isArray(raw.artifacts) ? raw.artifacts.filter((a) => a && typeof a === 'object') : [];
@@ -996,6 +1028,7 @@ async function createWorkerNode({
     workId,
     name,
     description = '',
+    descriptionAttachments = [],
     nodeType = 'internal',
     externalConfig = null,
     agentId = '',
@@ -1068,6 +1101,7 @@ async function createWorkerNode({
         role: 'worker',
         name: nodeName,
         description: typeof description === 'string' ? description.trim() : '',
+        descriptionAttachments: normalizeDescriptionAttachments(descriptionAttachments),
         kind: isExternal ? 'external' : 'internal',
         nodeType: isExternal ? 'external' : 'internal',
         executor: isExternal ? normalizedExternal.adapter : 'vcp',
@@ -1312,6 +1346,9 @@ async function updateNodeState({
                 ? normalizeFlowlockConfig({ enabled: false })
                 : normalizeFlowlockConfig({ ...(item.flowlock || {}), ...(patch.flowlock || {}) }))
             : normalizeFlowlockConfig(item.nodeType === 'external' ? { enabled: false } : item.flowlock);
+        const nextDescriptionAttachments = Object.prototype.hasOwnProperty.call(patch, 'descriptionAttachments')
+            ? normalizeDescriptionAttachments(patch.descriptionAttachments)
+            : normalizeDescriptionAttachments(item.descriptionAttachments);
         updatedNode = {
             ...item,
             ...patch,
@@ -1321,6 +1358,7 @@ async function updateNodeState({
             flowlock: nextFlowlock,
             masterId: nextMasterId,
             skillIds: nextSkillIds,
+            descriptionAttachments: nextDescriptionAttachments,
             id: item.id,
             updatedAt: now,
         };
@@ -2065,32 +2103,39 @@ async function createInboxItem({
     return { state: saved, item: saved.inbox.find((i) => i.id === itemId), node };
 }
 
-/** 处理收件箱条目：支持答复提问、审批放行（自动将关联制品置为 approved）或驳回修改。 */
+/** ????????????????????????????? approved??????????????? pending? */
 async function resolveInboxItem({
     workspacePath,
     workId,
     inboxId,
     decision = 'answered',
     replyText = '',
+    allowEmptyReply = false,
     appDataRoot = null,
 } = {}) {
-    if (!['answered', 'approved', 'rejected'].includes(decision)) {
-        throw new TypeError('收件箱处理动作仅支持 answered / approved / rejected');
+    if (!INBOX_STATUSES.has(decision)) {
+        throw new TypeError('?????????? pending / answered / approved / rejected');
     }
     const current = await readWorkState(workspacePath, workId);
     const target = current.inbox.find((item) => item && item.id === inboxId);
-    if (!target) throw new Error(`未找到收件箱条目: ${inboxId}`);
+    if (!target) throw new Error(`????????: ${inboxId}`);
 
     const cleanReply = typeof replyText === 'string' ? replyText.trim() : '';
-    if (decision === 'answered' && !cleanReply) {
-        throw new TypeError('请填写答复内容');
+    if (decision === 'answered' && !cleanReply && !allowEmptyReply) {
+        throw new TypeError('???????');
     }
     const now = Date.now();
-    const nextInbox = current.inbox.map((item) => (
-        item.id === inboxId
-            ? { ...item, status: decision, replyText: cleanReply, updatedAt: now, resolvedAt: now }
-            : item
-    ));
+    const isPending = decision === 'pending';
+    const nextInbox = current.inbox.map((item) => {
+        if (item.id !== inboxId) return item;
+        return {
+            ...item,
+            status: decision,
+            replyText: cleanReply || (isPending ? '' : item.replyText || ''),
+            updatedAt: now,
+            resolvedAt: isPending ? null : (item.resolvedAt || now),
+        };
+    });
 
     let nextArtifacts = current.artifacts;
     if (target.artifactId && target.kind === 'artifact_approval') {
@@ -2111,6 +2156,68 @@ async function resolveInboxItem({
         item: saved.inbox.find((i) => i.id === inboxId),
         artifact: target.artifactId ? saved.artifacts.find((a) => a.id === target.artifactId) || null : null,
         node: saved.nodes.find((n) => n.id === target.nodeId) || null,
+    };
+}
+
+/** ??????????????? pending / answered / approved / rejected ?????????????????? */
+async function updateInboxItemStatus({
+    workspacePath,
+    workId,
+    inboxId,
+    status,
+    replyText,
+    appDataRoot = null,
+} = {}) {
+    if (!INBOX_STATUSES.has(status)) {
+        throw new TypeError('???????? pending / answered / approved / rejected');
+    }
+    const current = await readWorkState(workspacePath, workId);
+    const target = current.inbox.find((item) => item && item.id === inboxId);
+    if (!target) throw new Error(`????????: ${inboxId}`);
+
+    const cleanReply = typeof replyText === 'string'
+        ? replyText.trim()
+        : (status === 'pending' ? '' : (target.replyText || ''));
+    const res = await resolveInboxItem({
+        workspacePath: current.workspace.path,
+        workId: current.id,
+        inboxId,
+        decision: status,
+        replyText: cleanReply,
+        allowEmptyReply: true,
+        appDataRoot,
+    });
+    let nextState = res.state;
+    const ownerNode = nextState.nodes.find((n) => n && n.id === target.nodeId);
+    if (ownerNode && ownerNode.status !== 'running') {
+        if (target.kind === 'completion_review' && status === 'approved') {
+            const doneRes = await completeNode({
+                workspacePath: nextState.workspace.path,
+                workId: nextState.id,
+                nodeId: ownerNode.id,
+                summary: target.prompt || ownerNode.completionSummary || '',
+                appDataRoot,
+            });
+            nextState = doneRes.state;
+        } else if (ownerNode.status !== 'done' && ownerNode.status !== 'error') {
+            const nextNodeStatus = hasPendingUserAction(nextState, ownerNode.id) ? 'waiting' : 'idle';
+            if (ownerNode.status !== nextNodeStatus) {
+                const upd = await updateNodeState({
+                    workspacePath: nextState.workspace.path,
+                    workId: nextState.id,
+                    nodeId: ownerNode.id,
+                    patch: { status: nextNodeStatus, lastError: null },
+                });
+                nextState = upd.state;
+            }
+        }
+    }
+    await recordRecentWork(appDataRoot, nextState);
+    return {
+        state: nextState,
+        item: nextState.inbox.find((i) => i.id === inboxId),
+        artifact: target.artifactId ? nextState.artifacts.find((a) => a.id === target.artifactId) || null : null,
+        node: nextState.nodes.find((n) => n.id === target.nodeId) || null,
     };
 }
 
@@ -2485,6 +2592,7 @@ module.exports = {
     resolveNodeRef,
     createInboxItem,
     resolveInboxItem,
+    updateInboxItemStatus,
     checkNodeApprovalGates,
     createNodeProposal,
     applyNodeProposal,

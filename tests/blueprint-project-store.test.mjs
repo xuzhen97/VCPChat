@@ -1022,3 +1022,182 @@ test('N5 5 态节点模型：旧状态静默迁移、hasPendingUserAction 与 co
         await fs.rm(baseDir, { recursive: true, force: true });
     }
 });
+
+
+test('N7 收件箱状态编辑：updateInboxItemStatus 支持状态切换并联动节点与制品状态', async () => {
+    const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bp-inbox-edit-'));
+    const wsPath = path.join(baseDir, 'ws');
+    const appData = path.join(baseDir, 'appdata');
+    await fs.mkdir(wsPath, { recursive: true });
+    await fs.mkdir(appData, { recursive: true });
+    let seq = 0;
+    const createTopic = async (opts) => ({ success: true, scope: { itemType: "agent", itemId: opts.agentId, topicId: `topic_${++seq}` }, topic: { id: `topic_${seq}`, name: opts.topicName } });
+
+    try {
+        const work = await projectStore.createWork({
+            workspace: { id: 'ws_inbox', alias: '收件箱测试', path: wsPath, enabled: true },
+            name: '收件箱状态编辑测试',
+            controllerAgentId: 'agent_ctrl',
+            createTopic,
+            appDataRoot: appData,
+        });
+        const n1Res = await projectStore.addInternalNode({
+            workspacePath: wsPath,
+            workId: work.id,
+            name: '设计节点',
+            agentId: 'agent_a',
+            createTopic,
+            appDataRoot: appData,
+        });
+        const n1 = n1Res.node;
+
+        // 创建提问条目并置节点为 waiting
+        const qRes = await projectStore.createInboxItem({
+            workspacePath: wsPath,
+            workId: work.id,
+            kind: 'question',
+            nodeId: n1.id,
+            title: '请确认配色',
+            prompt: '主色选冷色还是暖色？',
+            appDataRoot: appData,
+        });
+        await projectStore.updateNodeState({
+            workspacePath: wsPath,
+            workId: work.id,
+            nodeId: n1.id,
+            patch: { status: 'waiting' },
+        });
+
+        // 会话中已直接回复后，手动将收件箱状态编辑为 answered -> 节点应从 waiting 回落为 idle
+        const answeredRes = await projectStore.updateInboxItemStatus({
+            workspacePath: wsPath,
+            workId: work.id,
+            inboxId: qRes.item.id,
+            status: 'answered',
+            appDataRoot: appData,
+        });
+        assert.equal(answeredRes.item.status, 'answered');
+        assert.ok(answeredRes.item.resolvedAt > 0);
+        assert.equal(answeredRes.node.status, 'idle');
+
+        // 也可手动改回 pending -> 节点联动回到 waiting
+        const backPendingRes = await projectStore.updateInboxItemStatus({
+            workspacePath: wsPath,
+            workId: work.id,
+            inboxId: qRes.item.id,
+            status: 'pending',
+            appDataRoot: appData,
+        });
+        assert.equal(backPendingRes.item.status, 'pending');
+        assert.equal(backPendingRes.item.resolvedAt, null);
+        assert.equal(backPendingRes.node.status, 'waiting');
+
+        // 关键制品审批门：编辑为 approved 放行制品，编辑为 rejected 退回 draft
+        const artRes = await projectStore.upsertArtifact({
+            workspacePath: wsPath,
+            workId: work.id,
+            ownerNodeId: n1.id,
+            kind: 'spec',
+            name: '接口契约',
+            path: 'docs/api.md',
+            requiresApproval: true,
+            appDataRoot: appData,
+        });
+        const apInbox = await projectStore.createInboxItem({
+            workspacePath: wsPath,
+            workId: work.id,
+            kind: 'artifact_approval',
+            nodeId: n1.id,
+            artifactId: artRes.artifact.id,
+            title: '审批接口契约',
+            prompt: '请审批',
+            appDataRoot: appData,
+        });
+
+        const appRes = await projectStore.updateInboxItemStatus({
+            workspacePath: wsPath,
+            workId: work.id,
+            inboxId: apInbox.item.id,
+            status: 'approved',
+            appDataRoot: appData,
+        });
+        assert.equal(appRes.item.status, 'approved');
+        assert.equal(appRes.artifact.status, 'approved');
+
+        const rejRes = await projectStore.updateInboxItemStatus({
+            workspacePath: wsPath,
+            workId: work.id,
+            inboxId: apInbox.item.id,
+            status: 'rejected',
+            appDataRoot: appData,
+        });
+        assert.equal(rejRes.item.status, 'rejected');
+        assert.equal(rejRes.artifact.status, 'draft');
+    } finally {
+        await fs.rm(baseDir, { recursive: true, force: true });
+    }
+});
+
+test('N9 节点契约附件：createWorkerNode 与 updateNodeState 规范化并持久化 descriptionAttachments', async () => {
+    const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bp-n9-contract-att-'));
+    const wsPath = path.join(baseDir, 'ws');
+    const appData = path.join(baseDir, 'appdata');
+    await fs.mkdir(wsPath, { recursive: true });
+    await fs.mkdir(appData, { recursive: true });
+    let seq = 0;
+    const createTopic = async (opts) => ({
+        success: true,
+        scope: { itemType: 'agent', itemId: opts.agentId, topicId: `topic_${++seq}` },
+        topic: { id: `topic_${seq}`, name: opts.topicName },
+    });
+
+    try {
+        const work = await projectStore.createWork({
+            workspace: { id: 'ws_n9', alias: 'N9测试', path: wsPath, enabled: true },
+            name: 'N9契约附件测试',
+            controllerAgentId: 'agent_ctrl',
+            createTopic,
+            appDataRoot: appData,
+        });
+
+        const { node } = await projectStore.addInternalNode({
+            workspacePath: wsPath,
+            workId: work.id,
+            name: 'UI设计节点',
+            description: '参考附图布局',
+            descriptionAttachments: [
+                { type: 'image/png', src: 'file:///C:/ref.png', name: 'ref.png', size: 2048 },
+                { type: 'text/markdown', src: 'file:///C:/spec.md', name: 'spec.md', size: 512, isLiveReference: true },
+            ],
+            agentId: 'agent_ui',
+            createTopic,
+            appDataRoot: appData,
+        });
+
+        assert.equal(node.descriptionAttachments.length, 2);
+        assert.equal(node.descriptionAttachments[0].name, 'ref.png');
+        assert.equal(node.descriptionAttachments[1].isLiveReference, true);
+
+        const updated = await projectStore.updateNodeState({
+            workspacePath: wsPath,
+            workId: work.id,
+            nodeId: node.id,
+            patch: {
+                description: '更新后的契约说明',
+                descriptionAttachments: [
+                    { type: 'image/jpeg', src: 'file:///C:/v2.jpg', name: 'v2.jpg', size: 1024 },
+                ],
+            },
+        });
+        assert.equal(updated.node.description, '更新后的契约说明');
+        assert.equal(updated.node.descriptionAttachments.length, 1);
+        assert.equal(updated.node.descriptionAttachments[0].name, 'v2.jpg');
+
+        const reloaded = await projectStore.readWorkState(wsPath, work.id);
+        const reloadedNode = reloaded.nodes.find((n) => n.id === node.id);
+        assert.equal(reloadedNode.descriptionAttachments.length, 1);
+        assert.equal(reloadedNode.descriptionAttachments[0].src, 'file:///C:/v2.jpg');
+    } finally {
+        await fs.rm(baseDir, { recursive: true, force: true });
+    }
+});

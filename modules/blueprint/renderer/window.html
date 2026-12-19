@@ -262,7 +262,25 @@
                             <h4 id="bp-info-title">节点标题</h4>
                             <span class="bp-status-chip" id="bp-info-status">空闲</span>
                         </div>
+                        <div class="bp-info-contract-head">
+                            <span class="bp-info-subhead">职责与契约说明</span>
+                            <div class="bp-info-contract-actions">
+                                <button type="button" class="bp-cmd-btn bp-mini-link" id="bp-info-desc-edit-btn">编辑契约</button>
+                            </div>
+                        </div>
                         <p class="bp-info-desc" id="bp-info-desc">暂无岗位说明</p>
+                        <div class="bp-contract-att-list" id="bp-info-desc-attachments" hidden></div>
+                        <div class="bp-info-desc-editor" id="bp-info-desc-editor" hidden>
+                            <textarea id="bp-info-desc-input" rows="3" placeholder="说明该节点要产出的文件/制品、输入依赖或边界（支持粘贴图片或拖拽附件）"></textarea>
+                            <div class="attachment-preview-area bp-attachment-preview bp-contract-att-preview" id="bp-info-desc-attach-preview" hidden aria-label="契约附件预览"></div>
+                            <div class="bp-info-desc-editor-bar">
+                                <button type="button" class="bp-cmd-btn bp-mini-link" id="bp-info-desc-attach-btn" title="添加图片或文件附件（左键选择 · 右键源文件引用）">+ 添加图片/附件</button>
+                                <div class="bp-info-desc-editor-btns">
+                                    <button type="button" class="bp-cmd-btn bp-mini-link" id="bp-info-desc-cancel">取消</button>
+                                    <button type="button" class="bp-cmd-btn bp-cmd-primary bp-mini-link" id="bp-info-desc-save">保存契约</button>
+                                </div>
+                            </div>
+                        </div>
                     </section>
 
                     <section class="bp-art-section">
@@ -287,7 +305,6 @@
                                 </dd>
                             </div>
                             <div id="bp-info-ext-wrap" hidden><dt>外部执行器</dt><dd class="bp-mono" id="bp-info-ext">-</dd></div>
-                            <div><dt>VCPChat 话题</dt><dd class="bp-mono" id="bp-info-topic">-</dd></div>
                             <div><dt>关联 V 工程</dt><dd class="bp-mono" id="bp-info-forge">未绑定（按需自动创建）</dd></div>
                             <div>
                                 <dt>编码隔离</dt>
@@ -670,8 +687,14 @@
                         <input type="text" id="bp-node-name" placeholder="例如：核心玩法设计 / 美术风格契约 / 代码重构实现" autocomplete="off" required>
                     </div>
                     <div class="bp-field">
-                        <label for="bp-node-desc">职责与契约说明（可选）</label>
-                        <textarea id="bp-node-desc" rows="3" placeholder="说明该节点要产出的文件/制品、输入依赖或边界"></textarea>
+                        <div class="bp-field-label-row">
+                            <label for="bp-node-desc">职责与契约说明（可选）</label>
+                            <button type="button" class="bp-cmd-btn bp-mini-link" id="bp-node-desc-attach-btn" title="添加图片或文件附件（左键选择 · 右键源文件引用）">+ 添加图片/附件</button>
+                        </div>
+                        <div class="bp-contract-input-box" id="bp-node-desc-dropzone">
+                            <textarea id="bp-node-desc" rows="3" placeholder="说明该节点要产出的文件/制品、输入依赖或边界（支持粘贴截图或拖拽图片/文件）"></textarea>
+                            <div class="attachment-preview-area bp-attachment-preview bp-contract-att-preview" id="bp-node-desc-attach-preview" hidden aria-label="新建节点契约附件预览"></div>
+                        </div>
                     </div>
                     <div class="bp-field-row" id="bp-internal-agent-fields">
                         <div class="bp-field">

@@ -135,6 +135,24 @@ test('startNode 经中央入场推进，onTurnPersisted 回落 idle 并幂等写
             () => runner.startNode({ workspacePath: wsPath, workId: state.id, nodeId: node.id }),
             /最大并行节点上限/
         );
+        // 节点带契约附件且未输入新消息时，startNode 自动随默认任务单带上契约附件
+        await projectStore.updateWorkSettings({ workspacePath: wsPath, workId: state.id, maxConcurrentNodes: 3 });
+        await projectStore.updateNodeState({
+            workspacePath: wsPath,
+            workId: state.id,
+            nodeId: node.id,
+            patch: {
+                descriptionAttachments: [{ type: 'image/png', src: 'file:///C:/contract_ref.png', name: 'contract_ref.png', size: 100 }],
+            },
+        });
+        const withContractAtt = await runner.startNode({
+            workspacePath: wsPath,
+            workId: state.id,
+            nodeId: node.id,
+        });
+        assert.match(withContractAtt.message.content, /契约附件（1 个）：contract_ref\.png/);
+        assert.equal(withContractAtt.message.attachments.length, 1);
+        assert.equal(withContractAtt.message.attachments[0].src, 'file:///C:/contract_ref.png');
     } finally {
         await fs.rm(baseDir, { recursive: true, force: true });
     }

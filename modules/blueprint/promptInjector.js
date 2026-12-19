@@ -42,6 +42,9 @@ function buildNodeSystemPrompt({ work, node, resolvedPacks = null }) {
     if (node.description) {
         lines.push(`- 节点职责与契约：${node.description}`);
     }
+    if (Array.isArray(node.descriptionAttachments) && node.descriptionAttachments.length > 0) {
+        lines.push(`- 节点契约附件：${node.descriptionAttachments.map((a) => a.src ? `${a.name || '附件'}（${a.src}）` : (a.name || '附件')).join('；')}`);
+    }
     const packLines = formatResolvedPacksLines(resolvedPacks);
     if (packLines.length > 0) {
         lines.push(...packLines);

@@ -1209,3 +1209,79 @@ test('N5 节点 5 态展示与结项控制：preload/index 通道与抽屉完成
     assert.match(css, /\.bp-node-card\[data-status="done"\] \.bp-node-spine/);
     assert.match(css, /\.bp-status-chip\[data-status="done"\]/);
 });
+
+
+test('N7 收件箱状态编辑：preload/index 通道与卡片状态选择器接线完整', () => {
+    assert.ok(preloadApi.api.blueprintInboxStatus, 'preloadApi 应暴露 blueprintInboxStatus');
+
+    const indexSrc = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'index.js'), 'utf8');
+    assert.match(indexSrc, /const INBOX_STATUS = 'blueprint:inbox-status'/);
+    assert.match(indexSrc, /handleChannel\(INBOX_STATUS,[\s\S]*?nodeRunner\.updateInboxItemStatus/);
+
+    const runnerSrc = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'nodeRunner.js'), 'utf8');
+    assert.match(runnerSrc, /async function updateInboxItemStatus\(/);
+
+    const windowJs = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'window.js'), 'utf8');
+    assert.match(windowJs, /function getInboxStatusChoices\(item\)/);
+    assert.match(windowJs, /bp-inbox-status-select/);
+    assert.match(windowJs, /bp-inbox-status-save/);
+    assert.match(windowJs, /blueprintInboxStatus\?\.\(/);
+
+    const css = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'blueprint.css'), 'utf8');
+    assert.match(css, /\.bp-inbox-status-bar\s*\{/);
+    assert.match(css, /\.bp-inbox-status-select\s*\{/);
+});
+
+test('N9 节点优化：隐藏冗长 topic_id、统一节点尺寸、新建/编辑契约支持图片与附件', () => {
+    assert.ok(preloadApi.api.blueprintUpdateNodeDescription, 'preloadApi 应暴露 blueprintUpdateNodeDescription');
+
+    const html = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'window.html'), 'utf8');
+    const dom = new JSDOM(html);
+    const doc = dom.window.document;
+    assert.equal(doc.getElementById('bp-info-topic'), null, '信息面板不应再展示冗长的 #bp-info-topic');
+    assert.ok(doc.getElementById('bp-node-desc-attach-btn'), '新建节点弹窗应提供契约附件按钮');
+    assert.ok(doc.getElementById('bp-node-desc-attach-preview'), '新建节点弹窗应提供契约附件预览区');
+    assert.ok(doc.getElementById('bp-info-desc-edit-btn'), '信息面板应提供编辑契约按钮');
+    assert.ok(doc.getElementById('bp-info-desc-editor'), '信息面板应提供契约编辑器');
+    assert.ok(doc.getElementById('bp-info-desc-attach-btn'), '信息面板契约编辑器应提供附件按钮');
+    assert.ok(doc.getElementById('bp-info-desc-save'), '信息面板契约编辑器应提供保存按钮');
+
+    const windowJs = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'window.js'), 'utf8');
+    assert.doesNotMatch(windowJs, /bp-node-topic/, '节点卡片不应再渲染 .bp-node-topic');
+    assert.doesNotMatch(windowJs, /\$\('bp-drawer-meta'\)\.textContent = `[^`]*\$\{node\.topicId\}/, '抽屉副标题不应再拼接 node.topicId');
+    assert.match(windowJs, /createDescAttachmentCtrl = createBlueprintAttachmentController\(/);
+    assert.match(windowJs, /editDescAttachmentCtrl = createBlueprintAttachmentController\(/);
+    assert.match(windowJs, /blueprintUpdateNodeDescription\?\.\(/);
+
+    const css = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'blueprint.css'), 'utf8');
+    assert.match(css, /\.bp-node-card\s*\{[\s\S]*?width:\s*268px;[\s\S]*?height:\s*196px;/, '所有类型节点卡片应保持统一宽高 268x196');
+    assert.match(css, /\.bp-add-slot\s*\{[\s\S]*?width:\s*268px;[\s\S]*?height:\s*196px;/, '虚线添加槽位应与节点卡片保持一致尺寸');
+
+    const indexSrc = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'index.js'), 'utf8');
+    assert.match(indexSrc, /const NODE_DESCRIPTION = 'blueprint:node-description'/);
+    assert.match(indexSrc, /handleChannel\(NODE_DESCRIPTION,/);
+});
+
+test('N11 节点左侧状态脊：每种状态渲染独立图标', () => {
+    const windowJs = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'window.js'), 'utf8');
+    assert.match(windowJs, /const STATUS_ICON = \{/);
+    for (const st of ['idle', 'running', 'queued', 'waiting', 'waiting_reply', 'done', 'stopped', 'error']) {
+        assert.match(windowJs, new RegExp(`\\b${st}:\\s*'<`), `STATUS_ICON 应包含 ${st} 图标`);
+    }
+    const iconBlock = windowJs.match(/const STATUS_ICON = \{([\s\S]*?)\n\};/)?.[1] || '';
+    const bodies = [...iconBlock.matchAll(/:\s*'([^']+)'/g)].map((m) => m[1]);
+    assert.equal(bodies.length, 8, 'STATUS_ICON 应覆盖 8 种状态');
+    assert.equal(new Set(bodies).size, bodies.length, '各状态图标 path 应互不相同');
+    assert.match(windowJs, /function statusIconSvg\(status\)/);
+    assert.match(windowJs, /STATUS_ICON\[status\] \|\| STATUS_ICON\.idle/, '未知状态应回退 idle 图标');
+    assert.match(windowJs, /class="bp-node-spine"[^>]*>\$\{statusIconSvg\(node\.status\)\}/, '卡片状态脊应注入图标');
+    assert.match(windowJs, /queued:\s*'排队中'/);
+    assert.match(windowJs, /stopped:\s*'已停止'/);
+    assert.match(windowJs, /waiting_reply:\s*'待回复'/);
+
+    const css = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'blueprint.css'), 'utf8');
+    assert.match(css, /\.bp-node-spine\s*\{[\s\S]*?flex:\s*0 0 20px;/, '状态脊应加宽以承载图标');
+    assert.match(css, /\.bp-node-spine-icon\s*\{[\s\S]*?width:\s*12px;/);
+    assert.match(css, /\.bp-node-card\[data-status="running"\] \.bp-node-spine-icon\s*\{[\s\S]*?animation:\s*bp-spine-spin/);
+    assert.match(css, /@keyframes bp-spine-spin/);
+});

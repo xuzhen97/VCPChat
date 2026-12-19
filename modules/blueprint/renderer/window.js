@@ -11,10 +11,30 @@ const api = window.utilityAPI || window.electronAPI || null;
 const STATUS_LABEL = {
     idle: '空闲',
     running: '运行中',
+    queued: '排队中',
     waiting: '待确认',
+    waiting_reply: '待回复',
     error: '异常',
     done: '已完成',
+    stopped: '已停止',
 };
+
+// N11: 节点左侧状态脊图标（viewBox 18，stroke 风格与侧栏图标一致）
+const STATUS_ICON = {
+    idle: '<circle cx="9" cy="9" r="3.5"/>',
+    running: '<path d="M14.5 9A5.5 5.5 0 1 1 4.5 5.9"/><path d="M4.5 2.2v3.7h3.7"/>',
+    queued: '<path d="M5 5.5h8M5 9h8M5 12.5h8"/>',
+    waiting: '<circle cx="9" cy="9" r="6"/><path d="M9 5.5V9l2.5 1.5"/>',
+    waiting_reply: '<path d="M6.8 7.2a2.2 2.2 0 1 1 2.7 1.9c-.6.2-1 .7-1 1.3"/><circle cx="8.5" cy="13.2" r=".9" fill="currentColor" stroke="none"/>',
+    done: '<path d="m4.5 9.5 3 3 6-6.5"/>',
+    stopped: '<rect x="5.5" y="5.5" width="7" height="7" rx="1" fill="currentColor" stroke="none"/>',
+    error: '<path d="M9 4v6.2"/><circle cx="9" cy="13.4" r=".9" fill="currentColor" stroke="none"/>',
+};
+
+function statusIconSvg(status) {
+    const body = STATUS_ICON[status] || STATUS_ICON.idle;
+    return `<svg class="bp-node-spine-icon" viewBox="0 0 18 18" aria-hidden="true" data-status-icon="${STATUS_ICON[status] ? status : 'idle'}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
+}
 
 let cachedWorkspaces = [];
 let cachedAgents = [];
@@ -46,6 +66,8 @@ let zoomScale = 1;
 let chatHost = null;
 let chatHostPromise = null;
 let attachmentCtrl = null;
+let createDescAttachmentCtrl = null;
+let editDescAttachmentCtrl = null;
 
 function ensureChatHost() {
     if (chatHost) return Promise.resolve(chatHost);
@@ -1354,7 +1376,7 @@ function buildNodeCard(node) {
         : (node.model || (agentObj?.model ? `默认:${agentObj.model}` : '默认模型'));
 
     card.innerHTML = `
-        <div class="bp-node-spine" aria-hidden="true"></div>
+        <div class="bp-node-spine" aria-hidden="true">${statusIconSvg(node.status)}</div>
         <div class="bp-node-body">
             <header class="bp-node-head">
                 <span class="bp-node-num"></span>
@@ -1369,7 +1391,7 @@ function buildNodeCard(node) {
             </div>
             <p class="bp-node-desc"></p>
             <footer class="bp-node-foot">
-                <span class="bp-node-topic"></span>
+                <span class="bp-node-meta-foot"></span>
                 <div class="bp-card-btns">
                     <button type="button" class="bp-card-act"></button>
                 </div>
@@ -1482,7 +1504,14 @@ function buildNodeCard(node) {
         card.querySelectorAll('.bp-node-identity')[1]?.appendChild(propBadge);
     }
     card.querySelector('.bp-node-desc').textContent = node.description || (isRoot ? '入口总控节点，点击直接对话统筹目标与分工。' : '点击卡片打开对话栏。');
-    card.querySelector('.bp-node-topic').textContent = node.topicId;
+    const contractAttCount = Array.isArray(node.descriptionAttachments) ? node.descriptionAttachments.length : 0;
+    const footMetaEl = card.querySelector('.bp-node-meta-foot');
+    if (footMetaEl) {
+        const footParts = [];
+        if (contractAttCount > 0) footParts.push(`契约附件 ${contractAttCount}`);
+        if (node.forgeProjectId) footParts.push(`V工程 ${node.forgeProjectId}`);
+        footMetaEl.textContent = footParts.join(' · ') || (isExternal ? '外部 CLI' : 'VCP 节点');
+    }
 
     const actBtn = card.querySelector('.bp-card-act');
     const isRunning = node.status === 'running';
@@ -1744,13 +1773,15 @@ function syncDrawerHeader(node, idx = 0) {
     const executorLabel = isExternal
         ? `${getExternalAdapterShortLabel(extAdapter)}(${node.external?.mode || 'analyze'})`
         : node.agentName;
-    $('bp-drawer-meta').textContent = `${executorLabel} · ${modelText} · ${node.topicId}${forgeText}`;
+    $('bp-drawer-meta').textContent = `${executorLabel} · ${modelText}${forgeText}`;
 
     const contractEl = $('bp-drawer-contract');
-    if (node.description) {
-        contractEl.textContent = `职责与契约：${node.description}`;
+    const contractAtts = Array.isArray(node.descriptionAttachments) ? node.descriptionAttachments : [];
+    if (node.description || contractAtts.length > 0) {
+        renderContractSection(contractEl, node.description, contractAtts, { prefix: '职责与契约：' });
         contractEl.hidden = false;
     } else {
+        contractEl.innerHTML = '';
         contractEl.hidden = true;
     }
 
@@ -1799,6 +1830,179 @@ function setDrawerTab(tabName) {
     }
 }
 
+function openContractAttachment(att) {
+    if (!att) return;
+    const theme = document.body?.classList?.contains('light-theme') ? 'light' : 'dark';
+    const src = att.src || att.localPath || att._fileManagerData?.internalPath || '';
+    const fileType = att.type || att._fileManagerData?.type || '';
+    const title = att.name || att.originalName || '附件预览';
+    if (fileType.startsWith('image/') && src && typeof api?.openImageViewer === 'function') {
+        api.openImageViewer({ src, title, theme });
+        return;
+    }
+    if (src && typeof api?.blueprintOpenExternalUrl === 'function') {
+        void api.blueprintOpenExternalUrl({ url: src });
+    } else if (src && typeof api?.sendOpenExternalLink === 'function') {
+        api.sendOpenExternalLink(src);
+    }
+}
+
+function renderContractAttachmentsList(container, attachments = []) {
+    if (!container) return;
+    const list = Array.isArray(attachments) ? attachments : [];
+    container.innerHTML = '';
+    if (list.length === 0) {
+        container.hidden = true;
+        return;
+    }
+    container.hidden = false;
+    for (const att of list) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'bp-contract-att-chip';
+        const src = att.src || att.localPath || att._fileManagerData?.internalPath || '';
+        const type = att.type || att._fileManagerData?.type || '';
+        const name = att.name || att.originalName || '未命名附件';
+        chip.title = src ? `${name}\n${src}` : name;
+        if (type.startsWith('image/') && src) {
+            const img = document.createElement('img');
+            img.className = 'bp-contract-att-thumb';
+            img.src = src;
+            img.alt = name;
+            chip.appendChild(img);
+        } else {
+            const badge = document.createElement('span');
+            badge.className = 'bp-contract-att-icon';
+            badge.textContent = '📎';
+            chip.appendChild(badge);
+        }
+        const label = document.createElement('span');
+        label.className = 'bp-contract-att-name';
+        label.textContent = name;
+        chip.appendChild(label);
+        chip.addEventListener('click', (event) => {
+            event.stopPropagation();
+            openContractAttachment(att);
+        });
+        container.appendChild(chip);
+    }
+}
+
+function renderContractSection(container, description = '', attachments = [], { prefix = '' } = {}) {
+    if (!container) return;
+    container.innerHTML = '';
+    const text = typeof description === 'string' ? description.trim() : '';
+    const list = Array.isArray(attachments) ? attachments : [];
+    if (text) {
+        const p = document.createElement('div');
+        p.className = 'bp-drawer-contract-text';
+        p.textContent = prefix ? `${prefix}${text}` : text;
+        container.appendChild(p);
+    }
+    if (list.length > 0) {
+        const attWrap = document.createElement('div');
+        attWrap.className = 'bp-contract-att-list';
+        renderContractAttachmentsList(attWrap, list);
+        container.appendChild(attWrap);
+    }
+}
+
+function attachmentToStoredContractItem(att) {
+    if (!att || typeof att !== 'object') return null;
+    const fm = att._fileManagerData && typeof att._fileManagerData === 'object' ? att._fileManagerData : {};
+    const src = att.src || att.localPath || fm.internalPath || '';
+    const name = att.name || att.originalName || att.file?.name || fm.name || '未命名附件';
+    if (!src && !name) return null;
+    return {
+        type: att.type || fm.type || att.file?.type || 'application/octet-stream',
+        src,
+        name,
+        size: Number.isFinite(Number(att.size)) ? Number(att.size) : (Number.isFinite(Number(att.file?.size)) ? att.file.size : (Number(fm.size) || 0)),
+        ...(att.isLiveReference === true || fm.isLiveReference === true ? { isLiveReference: true } : {}),
+        ...(att._clientEditUid || fm._clientEditUid ? { _clientEditUid: att._clientEditUid || fm._clientEditUid } : {}),
+        ...(Object.keys(fm).length > 0 ? { _fileManagerData: fm } : {}),
+    };
+}
+
+function storedContractItemToPendingFile(item, idx = 0) {
+    if (!item || typeof item !== 'object') return null;
+    const src = item.src || item.localPath || item._fileManagerData?.internalPath || '';
+    const name = item.name || item.originalName || '未命名附件';
+    const type = item.type || item._fileManagerData?.type || 'application/octet-stream';
+    const size = Number(item.size) || 0;
+    const uid = item._clientEditUid || `bp_contract_${Date.now().toString(36)}_${idx}`;
+    return {
+        file: { name, type, size },
+        localPath: src,
+        originalName: name,
+        isLiveReference: item.isLiveReference === true,
+        _clientEditUid: uid,
+        _fileManagerData: {
+            ...(item._fileManagerData && typeof item._fileManagerData === 'object' ? item._fileManagerData : {}),
+            name,
+            type,
+            size,
+            internalPath: src,
+            _clientEditUid: uid,
+        },
+    };
+}
+
+function setInfoDescEditorVisible(editing, node = null) {
+    const descEl = $('bp-info-desc');
+    const attEl = $('bp-info-desc-attachments');
+    const editor = $('bp-info-desc-editor');
+    const editBtn = $('bp-info-desc-edit-btn');
+    if (!editor) return;
+    editor.hidden = !editing;
+    if (descEl) descEl.hidden = editing;
+    if (editBtn) editBtn.hidden = editing;
+    if (editing && node) {
+        if (attEl) attEl.hidden = true;
+        if ($('bp-info-desc-input')) $('bp-info-desc-input').value = node.description || '';
+        editDescAttachmentCtrl?.clear?.();
+        const pending = (Array.isArray(node.descriptionAttachments) ? node.descriptionAttachments : [])
+            .map((item, idx) => storedContractItemToPendingFile(item, idx))
+            .filter(Boolean);
+        if (pending.length > 0) editDescAttachmentCtrl?.restore?.(pending);
+        $('bp-info-desc-input')?.focus();
+    } else if (node) {
+        renderContractAttachmentsList(attEl, node.descriptionAttachments || []);
+    }
+}
+
+async function saveNodeContractEdit() {
+    if (!activeWork || !selectedNodeId) return false;
+    const node = activeWork.nodes?.find((n) => n && n.id === selectedNodeId);
+    if (!node) return false;
+    const description = $('bp-info-desc-input')?.value?.trim() || '';
+    const rawAttachments = editDescAttachmentCtrl?.toMessageAttachments?.() || [];
+    const descriptionAttachments = rawAttachments.map(attachmentToStoredContractItem).filter(Boolean);
+    const res = await api?.blueprintUpdateNodeDescription?.({
+        workspacePath: activeWork.workspace.path,
+        workId: activeWork.id,
+        nodeId: selectedNodeId,
+        description,
+        descriptionAttachments,
+    });
+    if (!res?.success) {
+        setFeedback($('bp-studio-feedback'), res?.message || '更新节点契约失败', 'error');
+        return false;
+    }
+    if (res.data?.state) {
+        activeWork = res.data.state;
+        renderCanvasNodes();
+        const idx = activeWork.nodes?.findIndex((n) => n && n.id === selectedNodeId) ?? 0;
+        const cur = activeWork.nodes?.[idx];
+        if (cur) {
+            setInfoDescEditorVisible(false, cur);
+            syncDrawerHeader(cur, idx);
+        }
+    }
+    setFeedback($('bp-studio-feedback'), '已保存节点职责与契约', 'ok');
+    return true;
+}
+
 function buildInfoNodeRow(targetNode, roleLabel = '') {
     const row = document.createElement('div');
     row.className = 'bp-info-child-row';
@@ -1844,6 +2048,7 @@ function renderDrawerInfo(node) {
             ? '入口总控节点，负责统筹本次蓝图工作目标、拆分节点分工与汇总交接回执。'
             : '暂无岗位说明，可在创建节点或总控协作中补充职责与交付契约。');
     }
+    setInfoDescEditorVisible(false, node);
 
     const isExternal = node.nodeType === 'external';
     const agentObj = cachedAgents.find((a) => a.id === node.agentId);
@@ -1890,7 +2095,6 @@ function renderDrawerInfo(node) {
             flowlockNote.hidden = !conflictText;
         }
     }
-    if ($('bp-info-topic')) $('bp-info-topic').textContent = node.topicId || '-';
     if ($('bp-info-forge')) $('bp-info-forge').textContent = node.forgeProjectId || '尚未绑定（编码触发时自动关联）';
     const iso = node.isolation || {};
     const isRootNode = node.role === 'root' || node.id === 'node_root';
@@ -2103,6 +2307,22 @@ function formatInboxStatusLabel(status) {
     return '待处理';
 }
 
+function getInboxStatusChoices(item) {
+    if (item?.kind === 'artifact_approval' || item?.kind === 'completion_review') {
+        return [
+            { value: 'pending', label: '待处理' },
+            { value: 'approved', label: '已放行' },
+            { value: 'rejected', label: '已驳回' },
+        ];
+    }
+    return [
+        { value: 'pending', label: '待处理' },
+        { value: 'answered', label: '已答复' },
+        { value: 'approved', label: '已确认' },
+        { value: 'rejected', label: '已驳回' },
+    ];
+}
+
 function buildInboxCardEl(item, nodeNameById, artifactById) {
     const card = document.createElement('div');
     card.className = 'bp-art-item';
@@ -2126,17 +2346,65 @@ function buildInboxCardEl(item, nodeNameById, artifactById) {
             <input type="text" class="bp-inbox-reply-input" placeholder="">
             <div class="bp-inbox-btn-row"></div>
         </div>
+        <div class="bp-inbox-status-bar">
+            <label class="bp-inbox-status-label">
+                <span>状态</span>
+                <select class="bp-inbox-status-select" aria-label="编辑收件箱条目状态"></select>
+            </label>
+            <button type="button" class="bp-cmd-btn bp-inbox-status-save" hidden>保存状态</button>
+        </div>
         <div class="bp-note-reply-box" hidden></div>
     `;
     card.querySelector('strong').textContent = item.title;
     card.querySelector('.bp-art-kind').textContent = isCompletionReview
         ? '结项验收'
         : (isApproval ? '制品审批门' : '提问确认');
-    card.querySelector('.bp-art-ver').textContent = formatInboxStatusLabel(item.status);
+    const verEl = card.querySelector('.bp-art-ver');
+    verEl.textContent = formatInboxStatusLabel(item.status);
+    verEl.dataset.inboxStatus = item.status || 'pending';
     card.querySelector('.bp-art-meta').textContent = art
         ? `节点：${ownerLabel} · ${art.path}（v${art.version || 1} · ${formatArtifactDigest(art)}）`
         : `节点：${ownerLabel} · ${item.id}`;
     card.querySelector('.bp-art-summary').textContent = item.prompt || (art?.summary || '');
+
+    const statusSelect = card.querySelector('.bp-inbox-status-select');
+    const statusSaveBtn = card.querySelector('.bp-inbox-status-save');
+    if (statusSelect && statusSaveBtn) {
+        const choices = getInboxStatusChoices(item);
+        for (const ch of choices) {
+            const opt = document.createElement('option');
+            opt.value = ch.value;
+            opt.textContent = ch.label;
+            statusSelect.appendChild(opt);
+        }
+        statusSelect.value = choices.some((c) => c.value === item.status) ? item.status : 'pending';
+        statusSelect.addEventListener('change', () => {
+            statusSaveBtn.hidden = statusSelect.value === item.status;
+        });
+        statusSaveBtn.addEventListener('click', async () => {
+            const nextStatus = statusSelect.value;
+            statusSaveBtn.disabled = true;
+            try {
+                const res = await api?.blueprintInboxStatus?.({
+                    workspacePath: activeWork.workspace.path,
+                    workId: activeWork.id,
+                    inboxId: item.id,
+                    status: nextStatus,
+                });
+                if (!res?.success) {
+                    setFeedback($('bp-studio-feedback'), res?.message || '更新收件箱状态失败', 'error');
+                    return;
+                }
+                activeWork = res.data.state;
+                renderCanvasNodes();
+                const cur = activeWork.nodes?.find((n) => n.id === selectedNodeId);
+                if (cur) syncDrawerHeader(cur);
+                setFeedback($('bp-studio-feedback'), `已将「${item.title}」状态更新为「${formatInboxStatusLabel(nextStatus)}」`, 'ok');
+            } finally {
+                statusSaveBtn.disabled = false;
+            }
+        });
+    }
 
     if (item.status === 'pending') {
         const controls = card.querySelector('.bp-inbox-controls');
@@ -3732,6 +4000,7 @@ function openAddNodeDialog(parentId = null) {
     populateModelSelect();
     populateMasterSelect($('bp-node-master'));
     renderSkillCheckboxes($('bp-node-skills'), []);
+    createDescAttachmentCtrl?.clear?.();
     setAddNodeType('internal');
     if (!dialog.open) dialog.showModal();
     $('bp-node-name')?.focus();
@@ -3980,6 +4249,9 @@ function wireActions() {
         const parentId = $('bp-node-parent')?.value?.trim() || null;
         const name = $('bp-node-name')?.value?.trim();
         const description = $('bp-node-desc')?.value?.trim() || '';
+        const descriptionAttachments = (createDescAttachmentCtrl?.toMessageAttachments?.() || [])
+            .map(attachmentToStoredContractItem)
+            .filter(Boolean);
         const isolationMode = $('bp-node-isolation-mode')?.value || 'auto';
         const masterId = $('bp-node-master')?.value?.trim() || '';
         const skillIds = [...document.querySelectorAll('#bp-node-skills input[type="checkbox"]:checked')]
@@ -3999,6 +4271,7 @@ function wireActions() {
                 adapter,
                 name,
                 description,
+                descriptionAttachments,
                 isolationMode,
                 masterId,
                 skillIds,
@@ -4023,6 +4296,7 @@ function wireActions() {
                 nodeType: 'internal',
                 name,
                 description,
+                descriptionAttachments,
                 isolationMode,
                 masterId,
                 skillIds,
@@ -4039,6 +4313,7 @@ function wireActions() {
         }
         $('bp-node-name').value = '';
         $('bp-node-desc').value = '';
+        createDescAttachmentCtrl?.clear?.();
         if ($('bp-node-isolation-mode')) $('bp-node-isolation-mode').value = 'auto';
         if ($('bp-node-master')) $('bp-node-master').value = '';
         renderSkillCheckboxes($('bp-node-skills'), []);
@@ -4148,6 +4423,19 @@ function wireActions() {
     });
     $('bp-info-model-input')?.addEventListener('change', (event) => {
         void applyNodeModelEdit(event.target.value || '');
+    });
+
+    $('bp-info-desc-edit-btn')?.addEventListener('click', () => {
+        const node = activeWork?.nodes?.find((n) => n && n.id === selectedNodeId);
+        if (!node) return;
+        setInfoDescEditorVisible(true, node);
+    });
+    $('bp-info-desc-cancel')?.addEventListener('click', () => {
+        const node = activeWork?.nodes?.find((n) => n && n.id === selectedNodeId);
+        setInfoDescEditorVisible(false, node || null);
+    });
+    $('bp-info-desc-save')?.addEventListener('click', () => {
+        void saveNodeContractEdit();
     });
 
     // S3.3：节点级单路 Flowlock 开关与心跳参数（仅内部节点；冲突或外部节点由主进程拒绝并回显）
@@ -4738,6 +5026,10 @@ function wireBlueprintEvents() {
             if (event.state) {
                 activeWork = event.state;
                 renderCanvasNodes();
+                if (event.type === 'inbox-updated' && !$('bp-drawer').hidden) {
+                    const cur = activeWork.nodes?.find((n) => n.id === selectedNodeId);
+                    if (cur) renderDrawerInbox(cur);
+                }
             }
             if (event.nodeId === selectedNodeId && !$('bp-drawer').hidden) {
                 const idx = activeWork.nodes?.findIndex((n) => n.id === selectedNodeId) ?? 0;
@@ -4814,6 +5106,34 @@ async function bootstrap() {
         },
         onToast: toast,
     });
+    createDescAttachmentCtrl = createBlueprintAttachmentController({
+        rawApi: api,
+        attachBtn: $('bp-node-desc-attach-btn'),
+        previewArea: $('bp-node-desc-attach-preview'),
+        textarea: $('bp-node-desc'),
+        dropTarget: $('bp-node-desc-dropzone'),
+        getScope: () => {
+            const agentId = $('bp-node-agent')?.value?.trim() || activeWork?.controlTopic?.agentId || 'blueprint_contract';
+            const topicId = activeWork?.controlTopic?.topicId || 'blueprint_draft';
+            return { agentId, topicId };
+        },
+        onToast: toast,
+    });
+    editDescAttachmentCtrl = createBlueprintAttachmentController({
+        rawApi: api,
+        attachBtn: $('bp-info-desc-attach-btn'),
+        previewArea: $('bp-info-desc-attach-preview'),
+        textarea: $('bp-info-desc-input'),
+        dropTarget: $('bp-info-desc-editor'),
+        getScope: () => {
+            const node = activeWork?.nodes?.find((n) => n.id === selectedNodeId);
+            return {
+                agentId: node?.agentId || activeWork?.controlTopic?.agentId || 'blueprint_contract',
+                topicId: node?.topicId || activeWork?.controlTopic?.topicId || 'blueprint_draft',
+            };
+        },
+        onToast: toast,
+    });
     wireWindowControls();
     const disposeTheme = wireTheme();
     const disposeEvents = wireBlueprintEvents();
@@ -4823,6 +5143,8 @@ async function bootstrap() {
     wireActions();
     window.addEventListener('pagehide', () => {
         attachmentCtrl?.dispose?.();
+        createDescAttachmentCtrl?.dispose?.();
+        editDescAttachmentCtrl?.dispose?.();
         disposeEmbedView();
         disposeEvents();
         disposeTheme();

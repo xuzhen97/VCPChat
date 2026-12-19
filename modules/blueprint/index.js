@@ -41,6 +41,7 @@ const NODE_REOPEN = 'blueprint:node-reopen';
 const NODE_DELETE = 'blueprint:node-delete';
 const NODE_MOVE = 'blueprint:node-move';
 const NODE_MODEL = 'blueprint:node-model';
+const NODE_DESCRIPTION = 'blueprint:node-description';
 const NODE_ACK_STALE = 'blueprint:node-ack-stale';
 const NODE_OPEN_IN_CHAT = 'blueprint:node-open-in-chat';
 const WORK_SETTINGS = 'blueprint:work-settings';
@@ -55,6 +56,7 @@ const WORKSPACE_FILE_READ = 'blueprint:workspace-file-read';
 const WORKSPACE_REVEAL_FILE = 'blueprint:workspace-reveal-file';
 const NOTE_SEND = 'blueprint:note-send';
 const INBOX_RESOLVE = 'blueprint:inbox-resolve';
+const INBOX_STATUS = 'blueprint:inbox-status';
 const PROPOSAL_APPLY = 'blueprint:proposal-apply';
 const PROPOSAL_DISMISS = 'blueprint:proposal-dismiss';
 const EXTERNAL_PROBE = 'blueprint:external-probe';
@@ -818,6 +820,7 @@ function register(host) {
                 workId,
                 name: payload.name,
                 description: payload.description,
+                descriptionAttachments: Array.isArray(payload.descriptionAttachments) ? payload.descriptionAttachments : [],
                 adapter: payload.adapter || 'agy',
                 mode: payload.mode || 'analyze',
                 model: payload.model || '',
@@ -839,6 +842,7 @@ function register(host) {
                 workId,
                 name: payload.name,
                 description: payload.description,
+                descriptionAttachments: Array.isArray(payload.descriptionAttachments) ? payload.descriptionAttachments : [],
                 agentId: payload.agentId,
                 agentName: payload.agentName,
                 model: payload.model,
@@ -1058,6 +1062,32 @@ function register(host) {
         const patch = targetNode?.nodeType === 'external'
             ? { model, external: { model } }
             : { model };
+        const result = await projectStore.updateNodeState({
+            workspacePath,
+            workId,
+            nodeId: payload.nodeId,
+            patch,
+        });
+        nodeRunner.syncWork(result.state);
+        return { success: true, data: result };
+    }));
+
+    handleChannel(NODE_DESCRIPTION, guardBlueprint(async (payload = {}) => {
+        const workspacePath = payload.workspacePath || activeWorkRef?.workspacePath;
+        const workId = payload.workId || activeWorkRef?.workId;
+        if (!workspacePath || !workId || !payload.nodeId) {
+            return { success: false, message: '缺少工作或节点标识' };
+        }
+        const workState = await projectStore.readWorkState(workspacePath, workId);
+        const targetNode = workState.nodes?.find((n) => n && n.id === payload.nodeId);
+        if (!targetNode) return { success: false, message: `未找到节点: ${payload.nodeId}` };
+        const patch = {};
+        if (Object.prototype.hasOwnProperty.call(payload, 'description')) {
+            patch.description = typeof payload.description === 'string' ? payload.description.trim() : '';
+        }
+        if (Object.prototype.hasOwnProperty.call(payload, 'descriptionAttachments')) {
+            patch.descriptionAttachments = Array.isArray(payload.descriptionAttachments) ? payload.descriptionAttachments : [];
+        }
         const result = await projectStore.updateNodeState({
             workspacePath,
             workId,
@@ -1310,6 +1340,22 @@ function register(host) {
             decision: payload.decision,
             replyText: payload.replyText,
             wakeNode: payload.wakeNode !== false,
+        });
+        return { success: true, data: res };
+    }));
+
+    handleChannel(INBOX_STATUS, guardBlueprint(async (payload = {}) => {
+        const workspacePath = payload.workspacePath || activeWorkRef?.workspacePath;
+        const workId = payload.workId || activeWorkRef?.workId;
+        if (!workspacePath || !workId) {
+            return { success: false, message: '???????????' };
+        }
+        const res = await nodeRunner.updateInboxItemStatus({
+            workspacePath,
+            workId,
+            inboxId: payload.inboxId,
+            status: payload.status,
+            replyText: payload.replyText,
         });
         return { success: true, data: res };
     }));
@@ -1660,10 +1706,7 @@ function register(host) {
     }));
 
     handleChannel(ATTACHMENTS_SELECT, guardBlueprint(async (payload = {}) => {
-        const { agentId, topicId, linkMode = 'default' } = payload;
-        if (!agentId || !topicId) {
-            return { success: false, message: '缺少 agentId 或 topicId' };
-        }
+        const { agentId = 'blueprint_contract', topicId = 'blueprint_draft', linkMode = 'default' } = payload;
         const openRes = await dialog.showOpenDialog(blueprintWindow, {
             title: linkMode === 'source' ? '选择以源文件实时引用的文件' : '选择要发送的图片或文件',
             properties: ['openFile', 'multiSelections'],
@@ -1696,9 +1739,9 @@ function register(host) {
     }));
 
     handleChannel(ATTACHMENTS_DROP, guardBlueprint(async (payload = {}) => {
-        const { agentId, topicId, files = [] } = payload;
-        if (!agentId || !topicId || !Array.isArray(files) || files.length === 0) {
-            return { success: false, message: '缺少话题标识或附件数据' };
+        const { agentId = 'blueprint_contract', topicId = 'blueprint_draft', files = [] } = payload;
+        if (!Array.isArray(files) || files.length === 0) {
+            return { success: false, message: '缺少附件数据' };
         }
         const fileManager = require('../fileManager');
         const results = [];
@@ -1733,9 +1776,9 @@ function register(host) {
     }));
 
     handleChannel(ATTACHMENTS_PASTE, guardBlueprint(async (payload = {}) => {
-        const { agentId, topicId, fileData = {} } = payload;
-        if (!agentId || !topicId || !fileData?.data) {
-            return { success: false, message: '缺少剪贴板图片数据或话题标识' };
+        const { agentId = 'blueprint_contract', topicId = 'blueprint_draft', fileData = {} } = payload;
+        if (!fileData?.data) {
+            return { success: false, message: '缺少剪贴板图片数据' };
         }
         const fileManager = require('../fileManager');
         const ext = String(fileData.extension || 'png').replace(/^\./, '').toLowerCase() || 'png';
@@ -1871,6 +1914,7 @@ module.exports = {
     NODE_DELETE,
     NODE_MOVE,
     NODE_MODEL,
+    NODE_DESCRIPTION,
     WORK_SETTINGS,
     NODE_FLOWLOCK,
     ARTIFACT_PUBLISH,
@@ -1880,6 +1924,7 @@ module.exports = {
     ARTIFACT_PICK_FILE,
     NOTE_SEND,
     INBOX_RESOLVE,
+    INBOX_STATUS,
     EXTERNAL_PROBE,
     EXTERNAL_MODELS,
     EXTERNAL_JOB_QUERY,

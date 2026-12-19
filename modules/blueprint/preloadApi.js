@@ -34,6 +34,7 @@ module.exports = {
         blueprintDeleteNode: invoke('blueprint:node-delete', 'payload').roles('utility'),
         blueprintMoveNode: invoke('blueprint:node-move', 'payload').roles('utility'),
         blueprintUpdateNodeModel: invoke('blueprint:node-model', 'payload').roles('utility'),
+        blueprintUpdateNodeDescription: invoke('blueprint:node-description', 'payload').roles('utility'),
         blueprintUpdateSettings: invoke('blueprint:work-settings', 'payload').roles('utility'),
         // 蓝图窗口用（S3.3）：节点级单路 Flowlock 开关（agentId 级单例，外部 CLI 节点禁止）。
         blueprintSetNodeFlowlock: invoke('blueprint:node-flowlock', 'payload').roles('utility'),
@@ -50,6 +51,7 @@ module.exports = {
         blueprintNoteSend: invoke('blueprint:note-send', 'payload').roles('utility'),
         // 蓝图窗口用（S1.5）：收件箱答复与关键制品审批门放行/驳回
         blueprintInboxResolve: invoke('blueprint:inbox-resolve', 'payload').roles('utility'),
+        blueprintInboxStatus: invoke('blueprint:inbox-status', 'payload').roles('utility'),
         // 蓝图窗口用（S1.6）：确认核销节点版本过期标记
         blueprintNodeAckStale: invoke('blueprint:node-ack-stale', 'payload').roles('utility'),
         // 蓝图窗口用（S1.7）：分工方案确认建节点 / 忽略，以及在 VCPChat 主窗口打开节点对应话题

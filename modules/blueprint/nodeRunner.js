@@ -316,6 +316,10 @@ function buildDefaultTaskMessage(work, node) {
     const parts = [`请开始执行蓝图工作「${work.name}」中的节点「${node.name}」。`];
     if (work.goal) parts.push(`工作目标：${work.goal}`);
     if (node.description) parts.push(`节点职责与契约：${node.description}`);
+    const contractAtts = Array.isArray(node.descriptionAttachments) ? node.descriptionAttachments : [];
+    if (contractAtts.length > 0) {
+        parts.push(`契约附件（${contractAtts.length} 个）：${contractAtts.map((a) => a.name || a.src).filter(Boolean).join('、')}`);
+    }
     return parts.join('\n');
 }
 
@@ -1288,8 +1292,12 @@ function createNodeRunner({
         if (!node) throw new Error(`未找到节点: ${nodeId}`);
 
         const cleanPrompt = typeof promptText === 'string' ? promptText.trim() : '';
-        const cleanAttachments = Array.isArray(attachments) ? attachments.filter((item) => item && typeof item === 'object') : [];
-        const content = cleanPrompt || (cleanAttachments.length > 0 ? '' : buildDefaultTaskMessage(work, node));
+        const explicitAttachments = Array.isArray(attachments) ? attachments.filter((item) => item && typeof item === 'object') : [];
+        const contractAttachments = !cleanPrompt && explicitAttachments.length === 0 && Array.isArray(node.descriptionAttachments)
+            ? node.descriptionAttachments.filter((item) => item && typeof item === 'object')
+            : [];
+        const cleanAttachments = explicitAttachments.length > 0 ? explicitAttachments : contractAttachments;
+        const content = cleanPrompt || (explicitAttachments.length > 0 ? '' : buildDefaultTaskMessage(work, node));
         const message = {
             id: `msg_${crypto.randomUUID()}`,
             role: 'user',
@@ -2571,6 +2579,33 @@ function createNodeRunner({
         return res;
     }
 
+    /** ???????????????????????????????????? */
+    async function updateInboxItemStatus({
+        workspacePath,
+        workId,
+        inboxId,
+        status,
+        replyText,
+    } = {}) {
+        const res = await projectStore.updateInboxItemStatus({
+            workspacePath,
+            workId,
+            inboxId,
+            status,
+            replyText,
+            appDataRoot,
+        });
+        syncWork(res.state);
+        emitEvent({
+            type: 'inbox-updated',
+            workId: res.state.id,
+            item: res.item,
+            artifact: res.artifact,
+            state: res.state,
+        });
+        return res;
+    }
+
     async function queryExternalJob({ workspacePath, workId, jobId, tailBytes } = {}) {
         if (!workId || !workspacePath) throw new TypeError('缺少 workId 或 workspacePath');
         const runner = getOrCreateExternalRunner({ id: workId, workspace: { path: workspacePath } });
@@ -3609,6 +3644,7 @@ function createNodeRunner({
         reopenNode,
         sendNote,
         answerInboxItem,
+        updateInboxItemStatus,
         notifyStalePropagation,
         recoverWorkState,
         clearNodeFlowlockRequest,

@@ -74,6 +74,22 @@ test('命中蓝图节点 topicId 时精准注入工作区、契约、V工程与�
     assert.match(next[0].content, /模型制作/);
     assert.match(next[0].content, /← 当前节点/);
 
+    // 节点带契约附件时注入契约附件清单
+    const workWithContractAtt = {
+        ...sampleWork,
+        nodes: sampleWork.nodes.map((n) => (
+            n.id === 'node_style'
+                ? { ...n, descriptionAttachments: [{ name: 'moodboard.png', src: 'file:///C:/moodboard.png', type: 'image/png' }] }
+                : n
+        )),
+    };
+    injector.indexWork(workWithContractAtt);
+    const withContractNext = injector.handleRequestMessages(original, {
+        agentId: 'agent_art',
+        topicId: 'topic_node_style',
+    });
+    assert.match(withContractNext[0].content, /节点契约附件：moodboard\.png（file:\/\/\/C:\/moodboard\.png）/);
+
     // 幂等：重复调用不二次注入
     const twice = injector.handleRequestMessages(next, {
         agentId: 'agent_art',
