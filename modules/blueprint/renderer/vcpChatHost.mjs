@@ -859,10 +859,32 @@ export async function createBlueprintChatHost({
 
         if (payload.type === 'end' || payload.type === 'error') {
             const finishReason = payload.type === 'error' ? 'error' : (payload.aborted ? 'aborted' : (payload.finishReason || 'completed'));
-            await renderer.projectStreamTerminal(messageId, finishReason, context);
+            try {
+                await renderer.projectStreamTerminal(messageId, finishReason, context);
+            } catch (error) {
+                console.warn('[BlueprintChatHost] projectStreamTerminal failed:', error?.message || error);
+            }
             startedStreamIds.delete(messageId);
             updateSendButtonState();
+            sweepZombieStreamBubble(messageId);
         }
+    }
+
+    /** terminal 未能收尾时（初始化状态被清 / 运行代竞态失效），活跃流状态会残留在投影里，
+     * sweepOrphanBubbles 的 isMessageActive 保护反而把僵尸气泡永久锁在流式态。
+     * 延迟验证气泡仍处流式/思考态则主动 discard；终稿落盘后的刷新会恢复完整消息。 */
+    function sweepZombieStreamBubble(messageId) {
+        if (!messageId) return;
+        const doc = container.ownerDocument || globalThis.document;
+        setTimeout(() => {
+            const bubble = doc?.querySelector?.(`.message-item[data-message-id="${messageId}"]`);
+            if (!bubble) return;
+            if (!bubble.classList.contains('streaming') && !bubble.classList.contains('thinking')) return;
+            if (streamProjection?.isMessageActive?.(messageId) !== true) return;
+            try { streamProjection.discardStreamingMessage?.(messageId); } catch { /* ignore */ }
+            // discard 只清运行态不移除 DOM：主动摘除僵尸气泡，终稿落盘刷新会恢复完整消息
+            try { bubble.remove(); } catch { /* ignore */ }
+        }, 1500);
     }
 
     function clear() {
@@ -885,6 +907,7 @@ export async function createBlueprintChatHost({
         handleStreamEvent,
         clear,
         updateSendButtonState,
+        hasActiveStream: () => Boolean(streamProjection?.getActiveStreamingMessageId?.()),
         getComposerMode,
         interruptComposer,
         handleComposerAction,

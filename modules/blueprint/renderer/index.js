@@ -36,6 +36,20 @@ export function install(context = {}) {
             });
             if (typeof chatAPI?.onBlueprintEmbedStreamEvent === 'function' && messageRenderer) {
                 const mirroredIds = new Set();
+                /** terminal 未能收尾时（流中刷新竞态 / 初始化状态丢失），活跃流状态残留会把气泡
+                 * 永久锁在流式态（syncHistoryFromFile 的活跃流保护反而固化它）。
+                 * 延迟验证仍处流式/思考态则主动 discard；终稿落盘的刷新会恢复完整消息。 */
+                const sweepZombieStreamBubble = (messageId) => {
+                    if (!messageId || typeof document === 'undefined') return;
+                    setTimeout(() => {
+                        const bubble = document.querySelector(`.message-item[data-message-id="${messageId}"]`);
+                        if (!bubble) return;
+                        if (!bubble.classList.contains('streaming') && !bubble.classList.contains('thinking')) return;
+                        try { messageRenderer.discardStreamingMessage?.(messageId); } catch { /* ignore */ }
+                        // discard 只清运行态不移除 DOM：主动摘除僵尸气泡，终稿落盘刷新会恢复完整消息
+                        try { bubble.remove(); } catch { /* ignore */ }
+                    }, 1500);
+                };
                 const handleMirroredStream = async (payload = {}) => {
                     const messageId = String(payload?.messageId || '').trim();
                     if (!messageId) return;
@@ -80,9 +94,14 @@ export function install(context = {}) {
                     }
                     if (payload.type === 'end' || payload.type === 'error') {
                         const finishReason = payload.type === 'error' ? 'error' : (payload.aborted ? 'aborted' : (payload.finishReason || 'completed'));
-                        await messageRenderer.projectStreamTerminal?.(messageId, finishReason, contextObj);
+                        try {
+                            await messageRenderer.projectStreamTerminal?.(messageId, finishReason, contextObj);
+                        } catch (error) {
+                            console.warn('[BlueprintEmbed] projectStreamTerminal failed:', error?.message || error);
+                        }
                         mirroredIds.delete(messageId);
                         window.updateSendButtonState?.();
+                        sweepZombieStreamBubble(messageId);
                     }
                 };
                 chatAPI.onBlueprintEmbedStreamEvent((payload) => { void handleMirroredStream(payload); });
