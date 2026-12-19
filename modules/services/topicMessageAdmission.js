@@ -726,7 +726,10 @@ class TopicMessageAdmission {
                 }
                 if (entry.message.role === 'user') {
                     this.rounds.set(key, 0);
-                    requested = entry;
+                    // triggerPolicy 'none' 的 user 消息只写盘不推进：蓝图模型覆盖路径借 admission
+                    // 落盘用户输入，回复由 runModelOverrideTurn 自行调度；若此处无视 policy 强制
+                    // requested，会与覆盖调度并行生成双回复（节点抽屉双气泡的根因）。
+                    if (entry.triggerPolicy !== 'none') requested = entry;
                     break;
                 }
                 if (entry.triggerPolicy === 'reply') requested = entry;
