@@ -1340,6 +1340,24 @@ body {
     background: var(--bp-board);
 }
 
+/* 对齐 VCPChat 主窗口 .chat-messages::before 的「短会话贴底弹簧」。
+   运行时追加的 chat.css 后加载，.chat-messages-container{display:block} 会覆盖上面
+   .bp-drawer-history 的 flex 声明；这里用双类选择器显式恢复列向 flex，并加一个
+   flex:1 0 0 的前置弹簧，让不足一屏的对话贴底（紧邻输入框）而不是悬在抽屉顶部。 */
+.bp-drawer-history.chat-messages-container {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+}
+
+.bp-drawer-history.chat-messages-container::before {
+    content: '';
+    display: block;
+    flex: 1 0 0;
+    min-height: 0;
+    pointer-events: none;
+}
+
 /* 对齐 VCPChat 原生消息容器：确保在蓝图工作台双皮肤（夜间图纸 / 工程白图）下对比度清晰 */
 .bp-drawer-history.chat-messages-container .message-item {
     max-width: 100%;

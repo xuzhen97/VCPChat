@@ -1092,3 +1092,14 @@ test('chat:history-written 钩子：nodeRunner.onHistoryWritten 仅对已登记�
         off();
     }
 });
+
+test('蓝图抽屉消息容器对齐主窗口短会话贴底弹簧：双类选择器恢复 flex 列布局并带 ::before 弹簧', () => {
+    const css = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'blueprint.css'), 'utf8');
+    // 运行时后加载的 chat.css 里 .chat-messages-container{display:block} 会覆盖单类 flex，必须用双类选择器恢复
+    assert.match(css, /\.bp-drawer-history\.chat-messages-container\s*\{[^}]*display:\s*flex/, '抽屉容器需以双类选择器恢复 display:flex');
+    assert.match(css, /\.bp-drawer-history\.chat-messages-container\s*\{[^}]*flex-direction:\s*column/, '抽屉容器需为列向 flex');
+    assert.match(css, /\.bp-drawer-history\.chat-messages-container::before\s*\{[^}]*flex:\s*1 0 0/, '缺少短会话贴底弹簧 ::before');
+    // 与主窗口 .chat-messages::before 贴底弹簧同构
+    const chatCss = fs.readFileSync(path.join(projectRoot, 'styles', 'chat.css'), 'utf8');
+    assert.match(chatCss, /\.chat-messages::before\s*\{[^}]*flex:\s*1 0 0/, '主窗口贴底弹簧基准规则应存在');
+});
