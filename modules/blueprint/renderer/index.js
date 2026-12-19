@@ -9,6 +9,33 @@ const ICON = '<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" vie
 export function install(context = {}) {
     const chatAPI = context.chatAPI || window.chatAPI || null;
     const { refs, itemListManager, chatManager } = context;
+    const isEmbed = typeof window !== 'undefined'
+        && new URLSearchParams(window.location?.search || '').get('embed') === 'blueprint';
+    if (isEmbed) {
+        if (typeof document !== 'undefined' && document.body) {
+            document.body.dataset.embedMode = 'blueprint';
+        }
+        if (!window.__blueprintEmbedListenerInstalled && typeof chatAPI?.onBlueprintEmbedSwitchTopic === 'function') {
+            window.__blueprintEmbedListenerInstalled = true;
+            chatAPI.onBlueprintEmbedSwitchTopic(async ({ agentId, topicId } = {}) => {
+                if (!agentId || !topicId) return;
+                try {
+                    if (refs?.currentSelectedItem?.get?.()?.id !== agentId) {
+                        const item = itemListManager?.findItemById?.(agentId, 'agent');
+                        if (!item) return;
+                        await chatManager?.selectItem?.(item.id, 'agent', item.name, item.avatarUrl, item.config || item);
+                    }
+                    if (refs?.currentTopicId?.get?.() !== topicId) {
+                        await chatManager?.selectTopic?.(topicId);
+                    }
+                } catch (error) {
+                    console.warn('[BlueprintEmbed] switch topic failed:', error?.message || error);
+                }
+            });
+            chatAPI.blueprintEmbedReady?.().catch?.(() => {});
+        }
+        return;
+    }
     if (!chatAPI?.blueprintOpen) return;
     const openWindow = () => chatAPI.blueprintOpen();
     const register = () => window.nextUiApps.register({

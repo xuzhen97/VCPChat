@@ -1883,19 +1883,27 @@ mainChatSettingsPresentationOwner.configureStartup({
     // Flowlock command/request ownership is provided by MainChatFlowlockOwner.
 
 
-    const flowlockOwner = createMainChatFlowlockOwner({
-        subscriptions: { command: chatAPI?.onFlowlockCommand, request: chatAPI?.onFlowlockRequest },
-        flowlockManager: window.flowlockManager,
-        getSelectedItem: currentSelectedItemRef.get,
-        messageInput,
-        uiHelperFunctions: window.uiHelperFunctions,
-        sendResponse: (commandData, responseData) => {
-            if (!commandData?.requestId || !chatAPI?.sendFlowlockRpcResponse) return;
-            chatAPI.sendFlowlockRpcResponse({ requestId: commandData.requestId, ok: responseData?.success !== false, data: responseData?.success === false ? undefined : responseData, error: responseData?.success === false ? responseData.error : undefined });
-        },
-    });
-    flowlockOwner.mount();
-    ownedRendererSubscriptions.add(flowlockOwner);
+    // 蓝图嵌入模式（main.html?embed=blueprint）：不抢主窗口 Flowlock 单例控制权
+    const isBlueprintEmbedMode = typeof window !== 'undefined'
+        && new URLSearchParams(window.location?.search || '').get('embed') === 'blueprint';
+    if (isBlueprintEmbedMode && document?.body) {
+        document.body.dataset.embedMode = 'blueprint';
+    }
+    if (!isBlueprintEmbedMode) {
+        const flowlockOwner = createMainChatFlowlockOwner({
+            subscriptions: { command: chatAPI?.onFlowlockCommand, request: chatAPI?.onFlowlockRequest },
+            flowlockManager: window.flowlockManager,
+            getSelectedItem: currentSelectedItemRef.get,
+            messageInput,
+            uiHelperFunctions: window.uiHelperFunctions,
+            sendResponse: (commandData, responseData) => {
+                if (!commandData?.requestId || !chatAPI?.sendFlowlockRpcResponse) return;
+                chatAPI.sendFlowlockRpcResponse({ requestId: commandData.requestId, ok: responseData?.success !== false, data: responseData?.success === false ? undefined : responseData, error: responseData?.success === false ? responseData.error : undefined });
+            },
+        });
+        flowlockOwner.mount();
+        ownedRendererSubscriptions.add(flowlockOwner);
+    }
 
 });
 

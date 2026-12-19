@@ -1103,3 +1103,55 @@ test('蓝图抽屉消息容器对齐主窗口短会话贴底弹簧：双类选�
     const chatCss = fs.readFileSync(path.join(projectRoot, 'styles', 'chat.css'), 'utf8');
     assert.match(chatCss, /\.chat-messages::before\s*\{[^}]*flex:\s*1 0 0/, '主窗口贴底弹簧基准规则应存在');
 });
+
+test('路线 A 嵌入真身：blueprint-embed.css / preloadApi / 嵌入模式 install 跳过主窗口注册并响应切话题', async () => {
+    const embedCssPath = path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'blueprint-embed.css');
+    assert.ok(fs.existsSync(embedCssPath), '缺少 blueprint-embed.css');
+    const embedCss = fs.readFileSync(embedCssPath, 'utf8');
+    assert.match(embedCss, /body\[data-embed-mode="blueprint"\]/);
+    assert.ok(preloadApi.api.blueprintEmbedSync, '缺少 blueprintEmbedSync');
+    assert.ok(preloadApi.api.blueprintEmbedReady, '缺少 blueprintEmbedReady');
+    assert.ok(preloadApi.api.onBlueprintEmbedSwitchTopic, '缺少 onBlueprintEmbedSwitchTopic');
+
+    const switched = [];
+    let readyCalled = 0;
+    let switchHandler = null;
+    const prevWindow = globalThis.window;
+    const prevDoc = globalThis.document;
+    globalThis.window = {
+        location: { search: '?embed=blueprint' },
+        nextUiApps: { register() { throw new Error('嵌入模式不应注册 nextUiApps'); } },
+        addEventListener() {},
+    };
+    globalThis.document = { body: { dataset: {} } };
+    try {
+        install({
+            chatAPI: {
+                blueprintOpen() { throw new Error('嵌入模式不应打开蓝图窗口'); },
+                onBlueprintEmbedSwitchTopic(fn) { switchHandler = fn; },
+                async blueprintEmbedReady() { readyCalled += 1; },
+            },
+            refs: {
+                currentSelectedItem: { get: () => ({ id: '' }) },
+                currentTopicId: { get: () => '' },
+            },
+            itemListManager: {
+                findItemById: (id) => ({ id, name: 'Kerr', avatarUrl: '', config: {} }),
+            },
+            chatManager: {
+                async selectItem(id) { switched.push(['item', id]); },
+                async selectTopic(tid) { switched.push(['topic', tid]); },
+            },
+        });
+        assert.equal(globalThis.document.body.dataset.embedMode, 'blueprint');
+        assert.equal(readyCalled, 1);
+        assert.equal(typeof switchHandler, 'function');
+        await switchHandler({ agentId: 'agent_kerr', topicId: 'topic_123' });
+        assert.deepEqual(switched, [['item', 'agent_kerr'], ['topic', 'topic_123']]);
+    } finally {
+        if (prevWindow === undefined) delete globalThis.window;
+        else globalThis.window = prevWindow;
+        if (prevDoc === undefined) delete globalThis.document;
+        else globalThis.document = prevDoc;
+    }
+});
