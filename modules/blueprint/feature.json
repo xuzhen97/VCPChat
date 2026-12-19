@@ -1,0 +1,25 @@
+{
+  "manifestVersion": "1.0.0",
+  "name": "Blueprint",
+  "displayName": "蓝图工作台",
+  "version": "0.1.0",
+  "description": "多智能体可视化协作工作台（VCP 原生版）。以独立话题承载节点并行执行，通过制品契约、纸条与审批门推进协作。在右栏“应用”里打开。",
+  "pluginType": "feature",
+  "main": "index.js",
+  "renderer": "modules/blueprint/renderer/index.js",
+  "tests": [
+    "tests/blueprint-feature.test.mjs",
+    "tests/blueprint-project-store.test.mjs",
+    "tests/blueprint-prompt-injector.test.mjs",
+    "tests/blueprint-node-runner.test.mjs",
+    "tests/blueprint-topic-bridge.test.mjs",
+    "tests/blueprint-external-runner.test.mjs",
+    "tests/blueprint-agy-adapter.test.mjs",
+    "tests/blueprint-minimax-adapter.test.mjs",
+    "tests/blueprint-worktree-manager.test.mjs",
+    "tests/blueprint-pack-store.test.mjs",
+    "tests/blueprint-controller.test.mjs",
+    "tests/blueprint-recovery.test.mjs"
+  ],
+  "defaultEnabled": true
+}

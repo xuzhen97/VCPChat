@@ -1,0 +1,810 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self' data:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src * data: file: blob:; media-src * data: file: blob:; font-src 'self' data:; connect-src 'none';">
+    <title>蓝图工作台</title>
+    <link rel="stylesheet" href="../../../styles/themes.css">
+    <link rel="stylesheet" href="./blueprint.css">
+</head>
+<body>
+    <div id="app" class="bp-app">
+        <!-- 顶栏：工程命令带 -->
+        <header class="bp-topbar">
+            <div class="bp-topbar-left">
+                <span class="bp-mark" aria-hidden="true">
+                    <svg viewBox="0 0 18 18"><rect x="2" y="2" width="5" height="5"/><rect x="11" y="2" width="5" height="5"/><rect x="6.5" y="11" width="5" height="5"/><path d="M7 4.5h4M4.5 7v6.5h2M13.5 7v6.5h-2"/></svg>
+                </span>
+                <span class="bp-brand">蓝图</span>
+                <span class="bp-sep" aria-hidden="true">/</span>
+                <button type="button" class="bp-crumb-btn" id="bp-work-crumb" title="切换工作区或蓝图工作">选择工作</button>
+                <span class="bp-stage-tag" id="bp-stage">S2.2</span>
+                <span class="bp-conn" id="bp-status" role="status">连接中…</span>
+            </div>
+
+            <div class="bp-topbar-right">
+                <div class="bp-health-strip" id="bp-health-strip" hidden>
+                    <span class="bp-pill" data-state="running"><i></i><b id="bp-count-running">0</b> 运行</span>
+                    <span class="bp-pill" data-state="waiting_reply"><i></i><b id="bp-count-waiting">0</b> 待回</span>
+                    <span class="bp-pill" data-state="idle"><i></i><b id="bp-count-idle">0</b> 空闲</span>
+                </div>
+                <button type="button" class="bp-cmd-btn bp-inbox-pill" id="bp-topbar-inbox" hidden title="跳转并查看待审批或待回复收件箱">
+                    收件箱 <b class="bp-mono" id="bp-topbar-inbox-count">0</b>
+                </button>
+                <label class="bp-topbar-ctrl" id="bp-concurrency-wrap" hidden title="同一蓝图工作允许同时运行的节点数上限">
+                    <span>并发</span>
+                    <select id="bp-max-concurrent">
+                        <option value="1">1</option>
+                        <option value="2">2</option>
+                        <option value="3" selected>3</option>
+                        <option value="4">4</option>
+                        <option value="6">6</option>
+                        <option value="8">8</option>
+                    </select>
+                </label>
+                <label class="bp-topbar-ctrl bp-topbar-check" id="bp-keep-alive-wrap" hidden title="关闭蓝图工作台或退出 VCPChat 时不终止正在运行的外部 CLI 任务；下次打开该工作时自动重连输出并结算">
+                    <input type="checkbox" id="bp-keep-external-alive">
+                    <span>外部任务续跑</span>
+                </label>
+                <label class="bp-topbar-ctrl" id="bp-autowake-wrap" hidden title="子节点交回回执时是否自动唤醒 N0 总控 Agent">
+                    <input type="checkbox" id="bp-active-autowake">
+                    <span>唤醒总控</span>
+                </label>
+                <button type="button" class="bp-cmd-btn bp-cmd-primary" id="bp-open-add-node" hidden>+ 添加节点</button>
+                <button type="button" class="bp-cmd-btn" id="bp-save-as-template" hidden title="将当前蓝图节点树存为可在首页复用的工作模板">存为模板</button>
+                <button type="button" class="bp-cmd-btn" id="bp-toggle-skin" title="切换夜间图纸 / 工程白图">图纸配色</button>
+                <div class="bp-win-controls" role="group" aria-label="窗口控制">
+                    <button type="button" data-action="minimize" title="最小化" aria-label="最小化">
+                        <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6.5h8"/></svg>
+                    </button>
+                    <button type="button" data-action="maximize" title="最大化或还原" aria-label="最大化或还原">
+                        <svg viewBox="0 0 12 12" aria-hidden="true"><rect x="2.2" y="2.2" width="7.6" height="7.6"/></svg>
+                    </button>
+                    <button type="button" data-action="close" title="关闭" aria-label="关闭">
+                        <svg viewBox="0 0 12 12" aria-hidden="true"><path d="m2.5 2.5 7 7m0-7-7 7"/></svg>
+                    </button>
+                </div>
+            </div>
+        </header>
+
+        <!-- 视图 1：工作区与蓝图工作选择台 -->
+        <main class="bp-home" id="bp-home-view">
+            <div class="bp-home-sheet">
+                <section class="bp-home-col">
+                    <header class="bp-sheet-head">
+                        <div>
+                            <h1>工作区与蓝图工作</h1>
+                            <p>复用 VCPChat 工作区（与 V 工程共享白名单），同一工作区可承载多次独立蓝图工作。</p>
+                        </div>
+                        <button type="button" class="bp-cmd-btn" id="bp-refresh-all">刷新</button>
+                    </header>
+
+                    <div class="bp-field">
+                        <label for="bp-workspace-select">VCPChat 工作区</label>
+                        <select id="bp-workspace-select"></select>
+                    </div>
+
+                    <div class="bp-list-block">
+                        <div class="bp-list-head">
+                            <span>当前工作区内的蓝图工作</span>
+                            <span class="bp-mono" id="bp-ws-work-count">0</span>
+                        </div>
+                        <ul class="bp-card-list" id="bp-workspace-works-list"></ul>
+                        <p class="bp-empty-hint" id="bp-ws-works-empty">该工作区暂无蓝图工作，可在右侧发起一次新工作。</p>
+                    </div>
+
+                    <div class="bp-list-block" id="bp-recent-section" hidden>
+                        <div class="bp-list-head">
+                            <span>最近打开</span>
+                        </div>
+                        <ul class="bp-card-list" id="bp-recent-list"></ul>
+                    </div>
+
+                    <div class="bp-list-block" id="bp-home-templates-section">
+                        <div class="bp-list-head">
+                            <span>工作模板（点选即用 · 含斜纹预设卡）</span>
+                            <div class="bp-deps-head-actions">
+                                <button type="button" class="bp-cmd-btn bp-mini-link" id="bp-home-new-tpl">+ 新建模板</button>
+                                <button type="button" class="bp-cmd-btn bp-mini-link" id="bp-home-import-tpl">导入</button>
+                            </div>
+                        </div>
+                        <div class="bp-tpl-home-list" id="bp-home-templates-list"></div>
+                    </div>
+                </section>
+
+                <section class="bp-home-col bp-home-form-col">
+                    <header class="bp-sheet-head">
+                        <div>
+                            <h2>发起一次新工作</h2>
+                            <p>绑定一位总控 Agent，自动创建本次工作的控制话题与蓝图台账。</p>
+                        </div>
+                    </header>
+
+                    <form class="bp-form" id="bp-create-work-form">
+                        <div class="bp-field">
+                            <label for="bp-work-name">工作名称</label>
+                            <input type="text" id="bp-work-name" placeholder="例如：新手村美术管线 / 格斗小游戏原型" autocomplete="off" required>
+                        </div>
+                        <div class="bp-field">
+                            <label for="bp-work-template">起始工作模板（可在左侧列表点击预览或新建模板）</label>
+                            <select id="bp-work-template">
+                                <option value="">空白蓝图工作（仅创建 N0 总控入口）</option>
+                            </select>
+                        </div>
+                        <div class="bp-tpl-preview" id="bp-home-tpl-preview" hidden>
+                            <div class="bp-tpl-preview-head">
+                                <strong id="bp-home-tpl-preview-title">模板结构预览</strong>
+                                <button type="button" class="bp-cmd-btn bp-mini-link" id="bp-home-tpl-clear">清空选用</button>
+                            </div>
+                            <div class="bp-tpl-preview-tree" id="bp-home-tpl-preview-tree"></div>
+                        </div>
+                        <div class="bp-field">
+                            <label for="bp-work-goal">工作目标与交付边界（可选）</label>
+                            <textarea id="bp-work-goal" rows="3" placeholder="简述本次工作要产出的核心制品与验收标准"></textarea>
+                        </div>
+                        <div class="bp-field">
+                            <label for="bp-controller-agent">总控 Agent</label>
+                            <select id="bp-controller-agent" required></select>
+                        </div>
+                        <label class="bp-check">
+                            <input type="checkbox" id="bp-control-autowake">
+                            <span>子节点交回回执时自动唤醒总控 Agent（默认仅记录不唤醒）</span>
+                        </label>
+                        <div class="bp-form-foot">
+                            <button type="submit" class="bp-cmd-btn bp-cmd-primary">创建并进入画布</button>
+                        </div>
+                    </form>
+                    <p class="bp-feedback" id="bp-home-feedback" role="status"></p>
+                </section>
+            </div>
+        </main>
+
+        <!-- 视图 2：左侧纵向导航轨 + 可扩展抽屉 + 右侧多层树形蓝图画布 -->
+        <div class="bp-studio" id="bp-studio-view" hidden>
+            <!-- 最左侧：纵向扩展 Tab 导航轨 -->
+            <nav class="bp-rail" id="bp-rail" aria-label="节点功能导航">
+                <button type="button" class="bp-rail-brand" id="bp-rail-toggle" data-tooltip="展开或收起侧栏" aria-label="展开或收起侧栏" aria-expanded="true">
+                    <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="3" width="6" height="6"/><rect x="11" y="3" width="6" height="6"/><rect x="7" y="11" width="6" height="6"/><path d="M9 6h2M6 9v5h1M14 9v5h-1"/></svg>
+                </button>
+
+                <div class="bp-rail-tabs" role="tablist" aria-label="节点面板视图" aria-orientation="vertical">
+                    <button type="button" class="bp-rail-btn is-active" data-drawer-tab="chat" data-tooltip="对话与执行" role="tab" aria-selected="true" aria-label="对话与执行">
+                        <svg viewBox="0 0 18 18" aria-hidden="true"><path d="M3 4.5a1.5 1.5 0 0 1 1.5-1.5h9A1.5 1.5 0 0 1 15 4.5v6.5a1.5 1.5 0 0 1-1.5 1.5H7.2L4 15v-2.5H4.5A1.5 1.5 0 0 1 3 11V4.5Z"/><path d="M6 7h6M6 9.5h4"/></svg>
+                    </button>
+                    <button type="button" class="bp-rail-btn" data-drawer-tab="info" data-tooltip="节点信息" role="tab" aria-selected="false" aria-label="节点信息">
+                        <svg viewBox="0 0 18 18" aria-hidden="true"><rect x="3" y="2.5" width="12" height="13" rx="1.2"/><path d="M6 6h6M6 9h6M6 12h4"/></svg>
+                    </button>
+                    <button type="button" class="bp-rail-btn" data-drawer-tab="artifacts" data-tooltip="制品与契约" role="tab" aria-selected="false" aria-label="制品与契约">
+                        <svg viewBox="0 0 18 18" aria-hidden="true"><path d="M2.5 5a1.2 1.2 0 0 1 1.2-1.2h3.4l1.4 1.6h5.8A1.2 1.2 0 0 1 15.5 6.6v7.2a1.2 1.2 0 0 1-1.2 1.2H3.7a1.2 1.2 0 0 1-1.2-1.2V5Z"/></svg>
+                        <span class="bp-rail-badge bp-mono" id="bp-drawer-artifact-count" data-count="0">0</span>
+                    </button>
+                    <button type="button" class="bp-rail-btn" data-drawer-tab="notes" data-tooltip="纸条问答" role="tab" aria-selected="false" aria-label="纸条问答">
+                        <svg viewBox="0 0 18 18" aria-hidden="true"><rect x="2.5" y="4" width="13" height="10" rx="1.2"/><path d="m3 4.8 6 4.7 6-4.7"/></svg>
+                        <span class="bp-rail-badge bp-mono" id="bp-drawer-notes-count" data-count="0">0</span>
+                    </button>
+                    <button type="button" class="bp-rail-btn" data-drawer-tab="inbox" data-tooltip="收件箱" role="tab" aria-selected="false" aria-label="收件箱">
+                        <svg viewBox="0 0 18 18" aria-hidden="true"><path d="M3 10.5V4.5A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5v6m-12 0h3.6l1.1 2h2.6l1.1-2H15v3.2a1.3 1.3 0 0 1-1.3 1.3H4.3A1.3 1.3 0 0 1 3 13.7v-3.2Z"/></svg>
+                        <span class="bp-rail-badge bp-mono" id="bp-drawer-inbox-count" data-count="0">0</span>
+                    </button>
+                    <button type="button" class="bp-rail-btn" data-drawer-tab="deps" data-tooltip="依赖图与版本" role="tab" aria-selected="false" aria-label="依赖图与版本">
+                        <svg viewBox="0 0 18 18" aria-hidden="true"><circle cx="4.5" cy="4.5" r="1.8"/><circle cx="13.5" cy="5.5" r="1.8"/><circle cx="9" cy="13.5" r="1.8"/><path d="M6.1 5.1 11.8 5.4M5.4 6.1l2.7 5.9M12.6 7.1 9.9 12"/></svg>
+                        <span class="bp-rail-badge bp-mono" id="bp-drawer-deps-count" data-count="0">0</span>
+                    </button>
+                    <button type="button" class="bp-rail-btn" data-drawer-tab="packs" data-tooltip="大师卡与技能" role="tab" aria-selected="false" aria-label="大师卡与技能">
+                        <svg viewBox="0 0 18 18" aria-hidden="true"><path d="M5 2.8h8a1 1 0 0 1 1 1v11.4l-5-3.1-5 3.1V3.8a1 1 0 0 1 1-1Z"/></svg>
+                        <span class="bp-rail-badge bp-mono" id="bp-drawer-packs-count" data-count="0">0</span>
+                    </button>
+                </div>
+
+                <div class="bp-rail-foot">
+                    <button type="button" class="bp-rail-btn" id="bp-rail-add-node" data-tooltip="添加子节点" aria-label="添加子节点">
+                        <svg viewBox="0 0 18 18" aria-hidden="true"><path d="M9 4v10M4 9h10"/></svg>
+                    </button>
+                    <button type="button" class="bp-rail-btn" id="bp-rail-collapse-btn" data-tooltip="收起侧栏" aria-label="收起侧栏">
+                        <svg viewBox="0 0 18 18" aria-hidden="true"><rect x="2.5" y="3" width="13" height="12" rx="1.2"/><path d="M6.8 3v12M11.6 7l-2 2 2 2"/></svg>
+                    </button>
+                </div>
+            </nav>
+
+            <!-- 左侧抽屉：点任意节点（含 N0 总控）切换内容与对话 -->
+            <aside class="bp-drawer" id="bp-drawer" hidden aria-label="节点检视与对话面板">
+                <header class="bp-drawer-head">
+                    <div class="bp-drawer-title-group">
+                        <div class="bp-drawer-kicker">
+                            <span class="bp-mono" id="bp-drawer-index">N0</span>
+                            <span class="bp-status-chip" id="bp-drawer-status">空闲</span>
+                        </div>
+                        <h3 id="bp-drawer-name">总控入口</h3>
+                        <p class="bp-drawer-sub" id="bp-drawer-meta"></p>
+                    </div>
+                    <div class="bp-drawer-tools">
+                        <button type="button" class="bp-cmd-btn" id="bp-node-pause" disabled>暂停</button>
+                        <button type="button" class="bp-cmd-btn" id="bp-node-resume" disabled>恢复</button>
+                        <button type="button" class="bp-cmd-btn" id="bp-refresh-history" title="刷新 VCPChat 话题历史">刷新</button>
+                        <button type="button" class="bp-cmd-btn" id="bp-node-open-vcp" title="切回 VCPChat 主窗口并打开此节点独立话题">在 VCPChat 打开</button>
+                        <button type="button" class="bp-icon-btn" id="bp-close-drawer" title="收起对话栏" aria-label="收起对话栏">×</button>
+                    </div>
+                </header>
+
+                <div class="bp-drawer-pane" id="bp-pane-chat">
+                    <div class="bp-drawer-contract" id="bp-drawer-contract" hidden></div>
+                    <div class="bp-chat-filter-bar" id="bp-chat-speaker-filter" hidden role="tablist" aria-label="按发言来源筛选"></div>
+
+                    <div class="bp-drawer-history chat-messages-container" id="bp-history-list"></div>
+
+                    <form class="bp-composer" id="bp-node-run-form">
+                        <div class="bp-vcp-composer-box">
+                            <div class="attachment-preview-area bp-attachment-preview" id="bp-attachment-preview" hidden aria-label="待发送附件预览"></div>
+                            <textarea id="bp-node-prompt" rows="2" placeholder="输入消息... (Enter 发送，Shift+Enter 换行；支持 Ctrl+V 粘贴截图或拖拽图片/文件)"></textarea>
+                            <div class="bp-vcp-composer-bar">
+                                <div class="bp-vcp-composer-left">
+                                    <button type="button" class="bp-vcp-mini-btn bp-vcp-attach-btn" id="bp-attach-btn" title="添加图片或文件附件（左键选择 · 右键源文件实时引用）" aria-label="添加附件">+</button>
+                                    <button type="button" class="bp-vcp-mini-btn" id="bp-composer-refresh" title="刷新 VCPChat 话题历史">↻</button>
+                                    <button type="button" class="bp-vcp-mini-btn" id="bp-composer-resume" title="恢复队列推进">▶</button>
+                                    <span class="bp-mono bp-composer-hint" id="bp-composer-hint">支持图片/附件 · 直连 VCPChat</span>
+                                </div>
+                                <div class="bp-vcp-composer-right">
+                                    <select id="bp-drawer-model" class="bp-vcp-model-select" title="切换当前节点使用的模型（话题级覆写）"></select>
+                                    <button type="submit" class="bp-vcp-send-btn" id="bp-node-start" title="发送 / 启动（Enter）" aria-label="发送">
+                                        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3m0 0-4 4m4-4 4 4"/></svg>
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    </form>
+                </div>
+
+                <div class="bp-drawer-pane bp-art-pane bp-info-pane" id="bp-pane-info" hidden>
+                    <section class="bp-art-section bp-info-hero">
+                        <div class="bp-info-breadcrumb bp-mono" id="bp-info-breadcrumb">工作区 / N0</div>
+                        <div class="bp-info-title-row">
+                            <h4 id="bp-info-title">节点标题</h4>
+                            <span class="bp-status-chip" id="bp-info-status">空闲</span>
+                        </div>
+                        <p class="bp-info-desc" id="bp-info-desc">暂无岗位说明</p>
+                    </section>
+
+                    <section class="bp-art-section">
+                        <header class="bp-art-head">
+                            <h4>执行身份与上下文绑定</h4>
+                            <div class="bp-deps-head-actions">
+                                <button type="button" class="bp-cmd-btn bp-mini-link" id="bp-info-open-vcp">在 VCPChat 打开</button>
+                                <button type="button" class="bp-cmd-btn bp-mini-link" id="bp-info-goto-chat">进入对话</button>
+                            </div>
+                        </header>
+                        <dl class="bp-info-kv">
+                            <div><dt>执行 Agent</dt><dd id="bp-info-agent">-</dd></div>
+                            <div><dt>使用模型</dt><dd class="bp-mono" id="bp-info-model">-</dd></div>
+                            <div id="bp-info-ext-wrap" hidden><dt>外部执行器</dt><dd class="bp-mono" id="bp-info-ext">-</dd></div>
+                            <div><dt>VCPChat 话题</dt><dd class="bp-mono" id="bp-info-topic">-</dd></div>
+                            <div><dt>关联 V 工程</dt><dd class="bp-mono" id="bp-info-forge">未绑定（按需自动创建）</dd></div>
+                            <div>
+                                <dt>编码隔离</dt>
+                                <dd>
+                                    <select id="bp-info-isolation-mode" title="自动判断编码节点并分配独立 Worktree 与 V 工程">
+                                        <option value="auto">自动判断（编码时隔离）</option>
+                                        <option value="isolated">强制独立 Worktree + V 工程</option>
+                                        <option value="shared">共享主工作区</option>
+                                    </select>
+                                </dd>
+                            </div>
+                            <div><dt>工作树分支</dt><dd class="bp-mono" id="bp-info-worktree">共享主工作区</dd></div>
+                            <div id="bp-info-flowlock-wrap">
+                                <dt>单路 Flowlock</dt>
+                                <dd class="bp-flowlock-dd">
+                                    <label class="bp-inline-check" title="开启后本节点每轮终稿落盘即挂接 VCPChat 心流（同一 Agent 同时只能挂接一路）">
+                                        <input type="checkbox" id="bp-info-flowlock-enabled">
+                                        <span id="bp-info-flowlock-label">关闭</span>
+                                    </label>
+                                    <span class="bp-flowlock-fields" id="bp-flowlock-fields" hidden>
+                                        <span>心跳</span>
+                                        <input type="number" id="bp-info-flowlock-heartbeat" min="2" max="3600" step="1" value="10">
+                                        <span>秒</span>
+                                        <input type="text" id="bp-info-flowlock-prompt" class="bp-flowlock-prompt" maxlength="1000" placeholder="心跳提示词（留空用默认）">
+                                    </span>
+                                </dd>
+                            </div>
+                        </dl>
+                        <p class="bp-info-iso-note" id="bp-info-iso-note" hidden></p>
+                        <p class="bp-info-iso-note" id="bp-info-flowlock-note" hidden></p>
+                        <div class="bp-iso-actions" id="bp-iso-actions">
+                            <button type="button" class="bp-cmd-btn bp-mini-link" id="bp-iso-prepare" title="按当前策略立即检测并准备 Worktree 与 V 工程">检测/就绪</button>
+                            <button type="button" class="bp-cmd-btn bp-mini-link" id="bp-iso-status" hidden>检查改动</button>
+                            <button type="button" class="bp-cmd-btn bp-cmd-primary bp-mini-link" id="bp-iso-merge" hidden>合并回主工作区</button>
+                            <button type="button" class="bp-cmd-btn bp-mini-link" id="bp-iso-cleanup" hidden>清理工作树</button>
+                        </div>
+                    </section>
+
+                    <section class="bp-art-section">
+                        <header class="bp-art-head">
+                            <h4>契约与制品摘要</h4>
+                            <button type="button" class="bp-cmd-btn bp-mini-link" id="bp-info-goto-artifacts">管理制品</button>
+                        </header>
+                        <div class="bp-info-subblock">
+                            <div class="bp-info-subhead">输入依赖</div>
+                            <div class="bp-art-list" id="bp-info-inputs"></div>
+                        </div>
+                        <div class="bp-info-subblock">
+                            <div class="bp-info-subhead">本节点产出</div>
+                            <div class="bp-art-list" id="bp-info-outputs"></div>
+                        </div>
+                    </section>
+
+                    <section class="bp-art-section">
+                        <header class="bp-art-head">
+                            <h4>拓扑上下游</h4>
+                            <button type="button" class="bp-cmd-btn bp-mini-link" id="bp-info-add-child">+ 添加子节点</button>
+                        </header>
+                        <div class="bp-info-subblock" id="bp-info-parent-wrap">
+                            <div class="bp-info-subhead">上游父节点</div>
+                            <div class="bp-art-list" id="bp-info-parent"></div>
+                        </div>
+                        <div class="bp-info-subblock">
+                            <div class="bp-info-subhead">接在后面的子节点</div>
+                            <div class="bp-art-list" id="bp-info-children"></div>
+                        </div>
+                    </section>
+                </div>
+
+                <div class="bp-drawer-pane bp-art-pane bp-files-pane" id="bp-pane-artifacts" hidden>
+                    <div class="bp-files-toolbar">
+                        <div class="bp-files-filter-row">
+                            <select id="bp-art-view-scope" title="显示范围">
+                                <option value="all-files" selected>工作区全部文件与交付物</option>
+                                <option value="artifacts-only">仅看已登记的节点交付物</option>
+                                <option value="inputs-only">仅看本节点引用的上游文件</option>
+                            </select>
+                            <select id="bp-art-node-scope" title="归属范围">
+                                <option value="workspace" selected>整个项目工作区</option>
+                                <option value="current-node">仅当前节点相关</option>
+                            </select>
+                        </div>
+                        <div class="bp-files-search-row">
+                            <select id="bp-art-type-filter" title="按文件类型筛选">
+                                <option value="all" selected>所有类型</option>
+                                <option value="image">图片</option>
+                                <option value="doc">文档/源码</option>
+                                <option value="web">网页</option>
+                                <option value="pdf">PDF</option>
+                                <option value="video">视频</option>
+                                <option value="audio">音频</option>
+                                <option value="other">其他文件</option>
+                            </select>
+                            <button type="button" class="bp-cmd-btn" id="bp-art-refresh-files" title="重新扫描工作区文件">刷新</button>
+                            <input type="search" id="bp-art-search" placeholder="搜索文件名、路径或正文摘要…" autocomplete="off">
+                        </div>
+                        <div class="bp-files-subtabs-row">
+                            <div class="bp-files-subtabs" role="tablist" aria-label="文件与制品视图">
+                                <button type="button" class="bp-subtab is-active" data-art-subtab="grid">卡片预览</button>
+                                <button type="button" class="bp-subtab" data-art-subtab="tree">目录树</button>
+                                <button type="button" class="bp-subtab" data-art-subtab="manage">依赖与登记 <b class="bp-mono" id="bp-art-manage-badge">0</b></button>
+                            </div>
+                            <button type="button" class="bp-cmd-btn bp-mini-link" id="bp-art-toggle-form">+ 登记交付物</button>
+                        </div>
+                    </div>
+
+                    <div class="bp-art-subpane" id="bp-art-subpane-grid">
+                        <div class="bp-art-inputs-strip" id="bp-art-inputs-strip" hidden>
+                            <span class="bp-art-inputs-label">本节点参考的上游文件</span>
+                            <div class="bp-art-inputs-chips" id="bp-art-inputs-chips"></div>
+                        </div>
+                        <div class="bp-files-status-line">
+                            <span id="bp-art-grid-summary">正在扫描工作区文件…</span>
+                        </div>
+                        <div class="bp-file-grid" id="bp-art-grid"></div>
+                    </div>
+
+                    <div class="bp-art-subpane" id="bp-art-subpane-tree" hidden>
+                        <div class="bp-file-tree" id="bp-art-tree"></div>
+                    </div>
+
+                    <div class="bp-art-subpane" id="bp-art-subpane-manage" hidden>
+                        <section class="bp-art-section">
+                            <header class="bp-art-head">
+                                <h4>选用其他节点产出作为本节点参考</h4>
+                                <span class="bp-art-hint">勾选后将在本节点执行时自动带上文件路径与说明</span>
+                            </header>
+                            <div class="bp-art-list" id="bp-art-inputs-list"></div>
+                        </section>
+
+                        <section class="bp-art-section">
+                            <header class="bp-art-head">
+                                <h4>本节点交付物登记与状态</h4>
+                                <span class="bp-art-hint">记录节点负责产出的正式文件，可设为需确认放行</span>
+                            </header>
+                            <div class="bp-art-list" id="bp-art-owned-list"></div>
+                            <form class="bp-art-form" id="bp-artifact-form">
+                                <div class="bp-art-form-row">
+                                    <input type="text" id="bp-art-name" placeholder="交付物名称（如：美术风格规范、主角设定图）" autocomplete="off" required>
+                                    <select id="bp-art-kind" title="交付物用途分类">
+                                        <option value="style-contract">美术规范与风格</option>
+                                        <option value="model-manifest">角色与模型清单</option>
+                                        <option value="scene-manifest">场景与布局清单</option>
+                                        <option value="spec" selected>设计文档 / 方案</option>
+                                        <option value="code">程序代码 / 脚本</option>
+                                        <option value="asset">图片与素材文件</option>
+                                    </select>
+                                </div>
+                                <div class="bp-art-path-row">
+                                    <input type="text" id="bp-art-path" placeholder="工作区内的文件相对路径（如 docs/美术规范.md）" autocomplete="off" required>
+                                    <button type="button" class="bp-cmd-btn" id="bp-art-pick">浏览选择</button>
+                                </div>
+                                <label class="bp-check"><input type="checkbox" id="bp-art-requires-approval" checked><span>关键交付物需在收件箱确认放行后，才继续推进下游节点</span></label>
+                                <div class="bp-art-form-row">
+                                    <input type="text" id="bp-art-summary" placeholder="补充说明这份文件包含什么内容（可选）" autocomplete="off">
+                                    <button type="submit" class="bp-cmd-btn bp-cmd-primary">登记 / 更新</button>
+                                </div>
+                            </form>
+                        </section>
+
+                        <section class="bp-art-section" id="bp-art-all-section">
+                            <header class="bp-art-head">
+                                <h4 id="bp-art-all-title">其他节点已登记交付物</h4>
+                                <span class="bp-mono bp-art-hint" id="bp-art-all-count">0 项</span>
+                            </header>
+                            <div class="bp-art-list" id="bp-art-all-list"></div>
+                        </section>
+                    </div>
+                </div>
+
+                <div class="bp-drawer-pane bp-art-pane" id="bp-pane-notes" hidden>
+                    <section class="bp-art-section" id="bp-note-node-section">
+                        <header class="bp-art-head">
+                            <h4>本节点纸条往来</h4>
+                            <span class="bp-mono bp-art-hint" id="bp-note-node-count">0 条</span>
+                        </header>
+                        <p class="bp-art-hint">节点执行遇到细节缺口时会自动向对端节点递纸条并收一次回执，无需人工传话或复制双方历史。</p>
+                        <div class="bp-art-list" id="bp-note-node-list"></div>
+                    </section>
+
+                    <details class="bp-art-section bp-note-manual">
+                        <summary>
+                            <h4>代当前节点向其他节点递纸条</h4>
+                            <span class="bp-art-hint">人工触发 · 点开填写</span>
+                        </summary>
+                        <form class="bp-art-form bp-note-form" id="bp-note-form">
+                            <div class="bp-art-form-row">
+                                <select id="bp-note-target" title="收件节点" required></select>
+                            </div>
+                            <textarea id="bp-note-content" rows="3" maxlength="2000" placeholder="输入问题或交付对齐请求（例：角色身高基准按米制还是厘米制？）" required></textarea>
+                            <div class="bp-note-opts">
+                                <label class="bp-check"><input type="checkbox" id="bp-note-want-reply" checked><span>需要对方回复（一张只回一次）</span></label>
+                                <label class="bp-check"><input type="checkbox" id="bp-note-wake-sender"><span>收到回执后自动唤醒本节点</span></label>
+                            </div>
+                            <div class="bp-form-foot">
+                                <button type="submit" class="bp-cmd-btn bp-cmd-primary">发送纸条</button>
+                            </div>
+                        </form>
+                    </details>
+
+                    <section class="bp-art-section" id="bp-note-all-section">
+                        <header class="bp-art-head">
+                            <h4 id="bp-note-all-title">其他节点纸条记录</h4>
+                            <span class="bp-mono bp-art-hint" id="bp-note-all-count">0 条</span>
+                        </header>
+                        <div class="bp-art-list" id="bp-note-all-list"></div>
+                    </section>
+                </div>
+
+                <div class="bp-drawer-pane bp-art-pane" id="bp-pane-inbox" hidden>
+                    <section class="bp-art-section" id="bp-proposals-section">
+                        <header class="bp-art-head">
+                            <h4>分工方案确认（ProposeNodes）</h4>
+                            <span class="bp-mono bp-art-hint" id="bp-proposals-count">0 份</span>
+                        </header>
+                        <div class="bp-art-list" id="bp-proposals-list"></div>
+                    </section>
+
+                    <section class="bp-art-section" id="bp-inbox-node-section">
+                        <header class="bp-art-head">
+                            <h4>本节点待处理审批与提问</h4>
+                            <span class="bp-mono bp-art-hint" id="bp-inbox-node-count">0 项</span>
+                        </header>
+                        <p class="bp-art-hint">未审批关键制品会阻塞绑定的下游节点启动。</p>
+                        <div class="bp-art-list" id="bp-inbox-node-list"></div>
+                    </section>
+
+                    <section class="bp-art-section" id="bp-inbox-all-section">
+                        <header class="bp-art-head">
+                            <h4 id="bp-inbox-all-title">其他节点待办与审批</h4>
+                            <span class="bp-mono bp-art-hint" id="bp-inbox-all-count">0 项</span>
+                        </header>
+                        <div class="bp-art-list" id="bp-inbox-all-list"></div>
+                    </section>
+                </div>
+
+                <div class="bp-drawer-pane bp-art-pane" id="bp-pane-deps" hidden>
+                    <section class="bp-art-section">
+                        <header class="bp-art-head">
+                            <h4>本节点输入依赖与过期核对</h4>
+                            <div class="bp-deps-head-actions">
+                                <button type="button" class="bp-cmd-btn bp-mini-link" id="bp-deps-ack-btn" hidden>确认已核对</button>
+                                <button type="button" class="bp-cmd-btn bp-cmd-primary bp-mini-link" id="bp-deps-rerun-btn" hidden>按新版本重跑</button>
+                            </div>
+                        </header>
+                        <div class="bp-art-list" id="bp-deps-inputs-list"></div>
+                    </section>
+
+                    <section class="bp-art-section">
+                        <header class="bp-art-head">
+                            <h4>本节点产出影响的下游节点</h4>
+                            <span class="bp-art-hint">上游升版时将自动标过期并通知以下节点</span>
+                        </header>
+                        <div class="bp-art-list" id="bp-deps-consumers-list"></div>
+                    </section>
+
+                    <section class="bp-art-section">
+                        <header class="bp-art-head">
+                            <h4>工作级版本过期警报</h4>
+                            <span class="bp-mono bp-art-hint" id="bp-deps-stale-count">0 项</span>
+                        </header>
+                        <div class="bp-art-list" id="bp-deps-stale-list"></div>
+                    </section>
+
+                    <section class="bp-art-section">
+                        <header class="bp-art-head">
+                            <h4>全局制品依赖图（有向边）</h4>
+                            <span class="bp-mono bp-art-hint" id="bp-deps-edges-count">0 条</span>
+                        </header>
+                        <div class="bp-art-list" id="bp-deps-edges-list"></div>
+                    </section>
+                </div>
+
+                <div class="bp-drawer-pane bp-art-pane bp-packs-pane" id="bp-pane-packs" hidden>
+                    <section class="bp-art-section">
+                        <header class="bp-art-head">
+                            <div>
+                                <h4>技能包与大师卡</h4>
+                                <span class="bp-art-hint" id="bp-packs-scope-summary">为当前节点按需启用技能规范与专家大师人设</span>
+                            </div>
+                            <div class="bp-deps-head-actions">
+                                <button type="button" class="bp-cmd-btn bp-mini-link" id="bp-pack-import-file">导入</button>
+                                <button type="button" class="bp-cmd-btn bp-mini-link" id="bp-pack-toggle-editor">新建</button>
+                            </div>
+                        </header>
+
+                        <div class="bp-packs-toolbar">
+                            <div class="bp-packs-tabs" role="tablist">
+                                <button type="button" class="bp-cmd-btn bp-packs-tab is-active" data-pack-tab="skill">技能包</button>
+                                <button type="button" class="bp-cmd-btn bp-packs-tab" data-pack-tab="master">大师卡</button>
+                            </div>
+                            <input type="search" id="bp-packs-search" class="bp-packs-search" placeholder="搜索名称、ID 或说明" autocomplete="off">
+                        </div>
+
+                        <form class="bp-pack-editor" id="bp-pack-editor" hidden>
+                            <div class="bp-field-row">
+                                <div class="bp-field">
+                                    <label for="bp-pack-edit-id">唯一 ID（填内置 ID 可覆写系统预设）</label>
+                                    <input type="text" id="bp-pack-edit-id" placeholder="留空自动生成或填内置 ID" autocomplete="off">
+                                </div>
+                                <div class="bp-field">
+                                    <label for="bp-pack-edit-name">名称</label>
+                                    <input type="text" id="bp-pack-edit-name" placeholder="例如：关卡策划专家 / 像素规范检查" autocomplete="off" required>
+                                </div>
+                            </div>
+                            <div class="bp-field">
+                                <label for="bp-pack-edit-summary">简要说明（可选）</label>
+                                <input type="text" id="bp-pack-edit-summary" placeholder="一句话说明适用场景或分工定位" autocomplete="off">
+                            </div>
+                            <div class="bp-field">
+                                <label for="bp-pack-edit-content">提示词正文 / 规则说明</label>
+                                <textarea id="bp-pack-edit-content" rows="5" placeholder="输入按需注入给节点的系统提示词或操作清单…" required></textarea>
+                            </div>
+                            <div class="bp-form-foot">
+                                <button type="button" class="bp-cmd-btn" id="bp-pack-edit-cancel">收起</button>
+                                <button type="submit" class="bp-cmd-btn bp-cmd-primary">保存用户提示包</button>
+                            </div>
+                        </form>
+
+                        <div class="bp-packs-list" id="bp-packs-list"></div>
+                        <p class="bp-feedback" id="bp-packs-feedback" role="status"></p>
+                    </section>
+                </div>
+                <div class="bp-drawer-resizer" id="bp-drawer-resizer" title="拖动调整对话栏宽度"></div>
+            </aside>
+
+            <section class="bp-canvas-viewport" id="bp-canvas-viewport" aria-label="工程蓝图画布">
+                <div class="bp-stage" id="bp-stage-layer">
+                    <svg class="bp-wires" id="bp-wires" aria-hidden="true"></svg>
+                    <div class="bp-tree-root" id="bp-tree-root"></div>
+                </div>
+                <div class="bp-zoom-hud" role="group" aria-label="画布缩放控制">
+                    <button type="button" id="bp-zoom-out" title="缩小">−</button>
+                    <span class="bp-mono" id="bp-zoom-label">100%</span>
+                    <button type="button" id="bp-zoom-in" title="放大">+</button>
+                    <button type="button" id="bp-zoom-reset" title="重置视图">归位</button>
+                </div>
+                <p class="bp-canvas-toast" id="bp-studio-feedback" role="status"></p>
+                <aside class="bp-preview-pane" id="bp-file-preview-pane" hidden aria-label="文件预览窗">
+                    <header class="bp-preview-head">
+                        <div class="bp-preview-tab">
+                            <span class="bp-file-ext-badge" id="bp-preview-ext">FILE</span>
+                            <strong id="bp-preview-title">未选择文件</strong>
+                            <span class="bp-preview-meta bp-mono" id="bp-preview-meta"></span>
+                        </div>
+                        <div class="bp-preview-tools">
+                            <button type="button" class="bp-cmd-btn bp-mini-link" id="bp-preview-quote" title="引用文件路径到当前节点输入框">引用</button>
+                            <button type="button" class="bp-cmd-btn bp-mini-link" id="bp-preview-reveal" title="在系统资源管理器中定位文件">资源管理器</button>
+                            <button type="button" class="bp-icon-btn" id="bp-preview-expand" title="展开或还原预览窗">⤢</button>
+                            <button type="button" class="bp-icon-btn" id="bp-preview-close" title="关闭预览">×</button>
+                        </div>
+                    </header>
+                    <div class="bp-preview-body" id="bp-preview-body"></div>
+                </aside>
+            </section>
+        </div>
+
+        <!-- 添加节点弹窗 -->
+        <dialog class="bp-dialog" id="bp-add-node-dialog" aria-labelledby="bp-add-node-title">
+            <form class="bp-dialog-inner" id="bp-node-create-form">
+                <header class="bp-dialog-head">
+                    <h3 id="bp-add-node-title">添加工作节点</h3>
+                    <button type="button" class="bp-icon-btn" id="bp-cancel-add-node" aria-label="关闭">×</button>
+                </header>
+                <div class="bp-dialog-body">
+                    <div class="bp-field">
+                        <label>节点执行类型</label>
+                        <div class="bp-type-toggle" id="bp-node-type-toggle" role="group" aria-label="节点执行类型">
+                            <button type="button" class="bp-type-btn is-active" data-node-type="internal">内部 VCP Agent</button>
+                            <button type="button" class="bp-type-btn" data-node-type="external">外部 CLI (agy / mcode)</button>
+                        </div>
+                        <input type="hidden" id="bp-node-type" value="internal">
+                    </div>
+                    <div class="bp-field">
+                        <label for="bp-node-parent">挂接在父节点下</label>
+                        <select id="bp-node-parent"></select>
+                    </div>
+                    <div class="bp-field">
+                        <label for="bp-node-name">节点名称</label>
+                        <input type="text" id="bp-node-name" placeholder="例如：核心玩法设计 / 美术风格契约 / 代码重构实现" autocomplete="off" required>
+                    </div>
+                    <div class="bp-field">
+                        <label for="bp-node-desc">职责与契约说明（可选）</label>
+                        <textarea id="bp-node-desc" rows="3" placeholder="说明该节点要产出的文件/制品、输入依赖或边界"></textarea>
+                    </div>
+                    <div class="bp-field-row" id="bp-internal-agent-fields">
+                        <div class="bp-field">
+                            <label for="bp-node-agent">执行 Agent</label>
+                            <select id="bp-node-agent"></select>
+                        </div>
+                        <div class="bp-field">
+                            <label for="bp-node-model">使用模型（可覆写）</label>
+                            <select id="bp-node-model"></select>
+                        </div>
+                    </div>
+                    <div class="bp-ext-panel" id="bp-external-agy-fields" hidden>
+                        <div class="bp-field" style="margin-bottom:8px;">
+                            <label for="bp-ext-adapter">外部 CLI 适配器</label>
+                            <select id="bp-ext-adapter">
+                                <option value="agy" selected>AGY (Antigravity CLI · agy)</option>
+                                <option value="minimax-code">MiniMax Code (mcode CLI)</option>
+                            </select>
+                        </div>
+                        <div class="bp-ext-probe-row">
+                            <span class="bp-mono bp-ext-probe-status" id="bp-ext-probe-status">准备探测本机外部 CLI…</span>
+                            <button type="button" class="bp-cmd-btn bp-mini-link" id="bp-ext-probe-btn">探测 CLI</button>
+                        </div>
+                        <div class="bp-field">
+                            <label for="bp-ext-mode" id="bp-ext-mode-label">执行模式</label>
+                            <select id="bp-ext-mode">
+                                <option value="analyze" selected>只读分析 (analyze / plan) — 仅读取与排查，不改源码</option>
+                                <option value="patch">补丁建议 (patch / plan) — 输出修改方案，不落盘</option>
+                                <option value="write">改写写入 (write / auto) — 允许直接创建或修改工作区文件</option>
+                            </select>
+                        </div>
+                        <div class="bp-field">
+                            <div class="bp-ext-model-label-row">
+                                <label for="bp-ext-model" id="bp-ext-model-label">指定模型（留空由外部 CLI 默认）</label>
+                                <span class="bp-mono bp-ext-model-hint" id="bp-ext-model-hint"></span>
+                            </div>
+                            <div class="bp-ext-model-row">
+                                <select id="bp-ext-model">
+                                    <option value="">跟随默认模型</option>
+                                </select>
+                                <button type="button" class="bp-cmd-btn bp-mini-link" id="bp-ext-models-refresh" title="重新探测本机 CLI 可用模型">刷新</button>
+                            </div>
+                        </div>
+                        <details class="bp-ext-advanced">
+                            <summary>高级选项（CLI 路径 / 自定义模型 / 代理 / 思考力度）</summary>
+                            <div class="bp-field" style="margin-top:8px;">
+                                <label for="bp-ext-model-custom">自定义模型 ID 覆写（可选，如 provider/model）</label>
+                                <input type="text" id="bp-ext-model-custom" placeholder="留空使用上方下拉模型；如 minimax/MiniMax-M4 或 minimax/MiniMax-M3.1-Flash" autocomplete="off">
+                            </div>
+                            <div class="bp-field-row" style="margin-top:8px;">
+                                <div class="bp-field">
+                                    <label for="bp-ext-bin" id="bp-ext-bin-label">CLI 可执行文件路径（可选）</label>
+                                    <input type="text" id="bp-ext-bin" placeholder="留空自动查找默认可执行文件" autocomplete="off">
+                                </div>
+                                <div class="bp-field">
+                                    <label for="bp-ext-proxy">HTTP/SOCKS 代理（可选）</label>
+                                    <input type="text" id="bp-ext-proxy" placeholder="如 http://127.0.0.1:7890" autocomplete="off">
+                                </div>
+                            </div>
+                            <div class="bp-field" style="margin-top:8px;">
+                                <label for="bp-ext-effort">思考力度覆写（仅支持模型可用，不支持的模型会拒绝执行）</label>
+                                <select id="bp-ext-effort">
+                                    <option value="" selected>跟随模型自带（推荐）</option>
+                                    <option value="low">low</option>
+                                    <option value="medium">medium</option>
+                                    <option value="high">high</option>
+                                    <option value="xhigh">xhigh</option>
+                                    <option value="max">max</option>
+                                </select>
+                            </div>
+                        </details>
+                    </div>
+                    <div class="bp-field">
+                        <label for="bp-node-isolation-mode">工作区隔离策略（编码节点防串改）</label>
+                        <select id="bp-node-isolation-mode">
+                            <option value="auto" selected>自动判断（推荐：仅编码任务自动开 Worktree + V 工程）</option>
+                            <option value="isolated">强制开启独立 Git Worktree + V 工程</option>
+                            <option value="shared">共享主工作区（文档/设计类直接同目录读写）</option>
+                        </select>
+                    </div>
+                    <div class="bp-field">
+                        <label for="bp-node-master">专家大师卡（可选）</label>
+                        <select id="bp-node-master">
+                            <option value="">不额外挂载大师卡</option>
+                        </select>
+                    </div>
+                    <div class="bp-field">
+                        <label>挂载技能包（可选，按需注入）</label>
+                        <div class="bp-pack-skill-checks" id="bp-node-skills"></div>
+                    </div>
+                    <p class="bp-dialog-note" id="bp-add-node-hint">节点将自动在所选 Agent 下创建独立 VCPChat 话题实现并发隔离；编码与工程任务将由系统自动分配独立 worktree 与 V 工程。</p>
+                </div>
+                <footer class="bp-dialog-foot">
+                    <button type="button" class="bp-cmd-btn" id="bp-cancel-add-node-btn">取消</button>
+                    <button type="submit" class="bp-cmd-btn bp-cmd-primary">创建节点</button>
+                </footer>
+            </form>
+        </dialog>
+
+        <dialog class="bp-dialog bp-tpl-dialog" id="bp-template-dialog" aria-labelledby="bp-tpl-dialog-title">
+            <form class="bp-dialog-inner" id="bp-template-form">
+                <header class="bp-dialog-head">
+                    <h3 id="bp-tpl-dialog-title">新建 / 编辑工作模板</h3>
+                    <button type="button" class="bp-icon-btn" id="bp-close-tpl-dialog" aria-label="关闭">×</button>
+                </header>
+                <div class="bp-dialog-body bp-packs-dialog-body">
+                    <input type="hidden" id="bp-tpl-edit-id" value="">
+                    <div class="bp-field-row">
+                        <div class="bp-field">
+                            <label for="bp-tpl-name">模板名称</label>
+                            <input type="text" id="bp-tpl-name" placeholder="例如：3D 动作游戏开发模板" autocomplete="off" required>
+                        </div>
+                        <div class="bp-field">
+                            <label for="bp-tpl-root-master">总控 N0 推荐大师卡（可选）</label>
+                            <select id="bp-tpl-root-master">
+                                <option value="">不预设总控大师卡</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="bp-field">
+                        <label for="bp-tpl-summary">模板说明</label>
+                        <input type="text" id="bp-tpl-summary" placeholder="简要说明适用项目类型与流水线节奏" autocomplete="off">
+                    </div>
+                    <div class="bp-field">
+                        <label for="bp-tpl-goal">预设默认目标（可选，新建工作时自动代入）</label>
+                        <textarea id="bp-tpl-goal" rows="2" placeholder="可选：写出这套模板的标准交付目标与验收要求"></textarea>
+                    </div>
+                    <div class="bp-field">
+                        <div class="bp-ext-model-label-row">
+                            <label>预设子节点树（按顺序建树，支持内部 VCP / 外部 AGY 与代码隔离）</label>
+                            <button type="button" class="bp-cmd-btn bp-mini-link" id="bp-tpl-add-node">+ 添加模板节点</button>
+                        </div>
+                        <div class="bp-tpl-nodes-list" id="bp-tpl-nodes-list"></div>
+                    </div>
+                    <p class="bp-feedback" id="bp-tpl-dialog-feedback" role="status"></p>
+                </div>
+                <footer class="bp-dialog-foot">
+                    <button type="button" class="bp-cmd-btn" id="bp-cancel-tpl-dialog">取消</button>
+                    <button type="submit" class="bp-cmd-btn bp-cmd-primary">保存工作模板</button>
+                </footer>
+            </form>
+        </dialog>
+    </div>
+    <div id="floating-toast-notifications-container" aria-live="polite"></div>
+    <script type="module" src="./window.js"></script>
+</body>
+</html>
