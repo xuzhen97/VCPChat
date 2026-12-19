@@ -1,0 +1,60 @@
+{
+  "name": "BlueprintController",
+  "displayName": "蓝图协作工具",
+  "pluginType": "hybridservice",
+  "version": "1.0.0",
+  "description": "让蓝图工作台内的 VCP Agent 在单轮推理中直接查询蓝图态势、读写共享制品契约、互发点对点纸条、向用户提问与提交分工方案。",
+  "author": "VCPChat Blueprint",
+  "license": "CC BY-NC-SA 4.0",
+  "entryPoint": {
+    "script": "BlueprintControllerService.js",
+    "timeout": 15000
+  },
+  "communication": {
+    "protocol": "direct"
+  },
+  "capabilities": {
+    "invocationCommands": [
+      {
+        "command": "GetWorkStatus",
+        "commandIdentifier": "GetWorkStatus",
+        "description": "只读查询当前蓝图工作的整体态势：包括 workId、callerNode、全部节点列表及状态、制品清单、待审批/待答复收件箱与待确认分工方案。\n参数：work_id（可选，当前话题内可自动识别）、node_id（可选）、include_notes（可选，传 true 附加近期与本节点相关的纸条）。\n示例：\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」BlueprintController「末」,\ncommand:「始」GetWorkStatus「末」,\nwork_id:「始」work_xxx「末」,\nnode_id:「始」N1「末」\n<<<[END_TOOL_REQUEST]>>>"
+      },
+      {
+        "command": "ListNodes",
+        "commandIdentifier": "ListNodes",
+        "description": "只读列出当前蓝图工作内的所有节点目录（含 id、code 如 N0/N1、name、status、executor、worktreePath、forgeProjectId），便于 SendNote 或排查下游。\n参数：work_id（可选）、node_id（可选）。\n示例：\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」BlueprintController「末」,\ncommand:「始」ListNodes「末」,\nwork_id:「始」work_xxx「末」\n<<<[END_TOOL_REQUEST]>>>"
+      },
+      {
+        "command": "GetArtifact",
+        "commandIdentifier": "GetArtifact",
+        "description": "查询当前蓝图工作的制品列表或指定制品详情；传 read_content=true 可按工作区边界安全读取文本制品正文内容。\n参数：work_id（可选）、artifact_id 或 name（可选；都省略时返回全部制品目录）、read_content（可选，true/false）、max_bytes（可选，默认 32768）。\n示例：\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」BlueprintController「末」,\ncommand:「始」GetArtifact「末」,\nwork_id:「始」work_xxx「末」,\nname:「始」美术风格契约「末」,\nread_content:「始」true「末」\n<<<[END_TOOL_REQUEST]>>>"
+      },
+      {
+        "command": "PublishArtifact",
+        "commandIdentifier": "PublishArtifact",
+        "description": "将当前工作区内已产出的交付文件正式登记（或升版更新）到蓝图制品台账，并自动触发版本过期传播与关键制品审批门；若路径越界会立即返回错误以便本轮修正。\n必填参数：name（制品名称）、path（工作区相对路径，或严格落在工作区内的绝对路径）。\n可选参数：work_id、node_id、artifact_id、kind（style-contract|model-manifest|scene-manifest|spec|code|asset）、summary、status（draft|approved）、requires_approval（true/false）。\n示例：\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」BlueprintController「末」,\ncommand:「始」PublishArtifact「末」,\nwork_id:「始」work_xxx「末」,\nnode_id:「始」N1「末」,\nkind:「始」style-contract「末」,\nname:「始」美术风格契约「末」,\npath:「始」docs/art-style.md「末」,\nsummary:「始」确定冷青调像素规格与色板「末」\n<<<[END_TOOL_REQUEST]>>>"
+      },
+      {
+        "command": "SendNote",
+        "commandIdentifier": "SendNote",
+        "description": "向蓝图内其他节点递送点对点纸条（派入对方独立 Topic，不复制完整历史，最多 2000 字）。\n必填参数：to_node_id（支持 N0/N1 编号、节点 ID 或精确节点名）、content（问题或对齐内容）。\n可选参数：work_id、node_id（发件节点）、want_reply（默认 true）、wake_sender（默认 false）。\n示例：\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」BlueprintController「末」,\ncommand:「始」SendNote「末」,\nwork_id:「始」work_xxx「末」,\nnode_id:「始」N2「末」,\nto_node_id:「始」N1「末」,\ncontent:「始」主角碰撞盒是 32x48 还是 64x64？「末」,\nwant_reply:「始」true「末」\n<<<[END_TOOL_REQUEST]>>>"
+      },
+      {
+        "command": "ReplyNote",
+        "commandIdentifier": "ReplyNote",
+        "description": "定向回复寄给本节点的待回复纸条（每张纸条仅能回执一次，自动回写发件节点话题）。\n必填参数：note_id、reply。\n可选参数：work_id、node_id。\n示例：\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」BlueprintController「末」,\ncommand:「始」ReplyNote「末」,\nwork_id:「始」work_xxx「末」,\nnode_id:「始」N1「末」,\nnote_id:「始」note_xxx「末」,\nreply:「始」统一按 64x64 画布、32x48 碰撞盒导出。「末」\n<<<[END_TOOL_REQUEST]>>>"
+      },
+      {
+        "command": "AskUser",
+        "commandIdentifier": "AskUser",
+        "description": "当需要用户拍板选型或补充关键需求时，向蓝图收件箱投递待答复问题卡片。\n参数：title、question（必填其一）、options（可选，JSON 数组或逗号分隔）、work_id、node_id。\n示例：\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」BlueprintController「末」,\ncommand:「始」AskUser「末」,\nwork_id:「始」work_xxx「末」,\nnode_id:「始」N0「末」,\ntitle:「始」战斗美术基调选型「末」,\nquestion:「始」更倾向写实武侠还是低饱和复古像素？「末」,\noptions:「始」[\"写实武侠\",\"复古像素\"]「末」\n<<<[END_TOOL_REQUEST]>>>"
+      },
+      {
+        "command": "ProposeNodes",
+        "commandIdentifier": "ProposeNodes",
+        "description": "（规划/总控节点专用）提交待用户确认的子节点分工方案（确认后才建节点且不自动开工）。\n必填参数：nodes（JSON 对象数组，每项含 name，可选 description/agentName/agentId/model/parentRef）；可选 title、summary、work_id、node_id。\n示例：\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」BlueprintController「末」,\ncommand:「始」ProposeNodes「末」,\nwork_id:「始」work_xxx「末」,\nnode_id:「始」N0「末」,\ntitle:「始」美术管线分工方案「末」,\nsummary:「始」按风格契约→角色模型→场景搭建三阶段推进「末」,\nnodes:「始」[{\"name\":\"美术风格设计\",\"description\":\"制定色彩与尺寸契约\",\"parentRef\":\"N0\"}]「末」\n<<<[END_TOOL_REQUEST]>>>"
+      }
+    ]
+  }
+}

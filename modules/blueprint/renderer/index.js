@@ -1,0 +1,128 @@
+// 蓝图工作台在主窗口这一侧的入口（feature.json 的 renderer，由 modules/renderer/appFeatures.js 载入）。
+// 通过 window.nextUiApps 登记到 VCPContributions.apps，供右栏“应用”显示。
+// 点开时只打开蓝图工作台的独立窗口，不在主窗口内挂载界面。
+
+const ICON = '<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square">'
+    + '<rect x="3" y="4" width="6" height="6"/><rect x="15" y="4" width="6" height="6"/><rect x="9" y="14" width="6" height="6"/>'
+    + '<path d="M9 7h6M6 10v7h3M18 10v7h-3"/></svg>';
+
+export function install(context = {}) {
+    const chatAPI = context.chatAPI || window.chatAPI || null;
+    const { refs, itemListManager, chatManager } = context;
+    if (!chatAPI?.blueprintOpen) return;
+    const openWindow = () => chatAPI.blueprintOpen();
+    const register = () => window.nextUiApps.register({
+        id: 'blueprint',
+        title: '蓝图工作台',
+        kind: 'internal',
+        iconSvg: ICON,
+        openWindow,
+        mount(container, app) {
+            openWindow();
+            // 等登记表记录后再关闭标签页，避免留在主窗口标签栏里。
+            setTimeout(() => app?.close?.(), 0);
+            return () => {};
+        },
+    });
+    if (window.nextUiApps?.register) register();
+    else window.addEventListener('next-ui-apps-ready', register, { once: true });
+
+    const markBlueprintTopicRead = async ({ agentId, topicId, topicEl = null } = {}) => {
+        if (!agentId || !topicId || typeof chatAPI.blueprintMarkTopicRead !== 'function') return null;
+        try {
+            const res = await chatAPI.blueprintMarkTopicRead({ agentId, topicId });
+            if (res?.success && (res.clearedUnread || res.seeded || topicEl?.__topicData?.unread)) {
+                if (topicEl?.__topicData) {
+                    topicEl.__topicData.unread = false;
+                    delete topicEl.__topicData.unreadSource;
+                }
+                topicEl?.classList?.remove('has-unread-topic');
+                topicEl?.querySelector?.('.topic-unread-indicator')?.remove?.();
+                await itemListManager?.refreshUnreadCounts?.();
+            }
+            return res;
+        } catch {
+            return null;
+        }
+    };
+
+    if (typeof document !== 'undefined' && !window.__blueprintTopicClickHookInstalled) {
+        window.__blueprintTopicClickHookInstalled = true;
+        document.addEventListener('click', (event) => {
+            const topicEl = event.target?.closest?.('#topicList .topic-item[data-topic-id]');
+            if (!topicEl) return;
+            if (topicEl.dataset.itemType && topicEl.dataset.itemType !== 'agent') return;
+            const topicId = topicEl.dataset.topicId;
+            const agentId = topicEl.dataset.itemId || refs?.currentSelectedItem?.get?.()?.id;
+            const title = topicEl.__topicData?.name || topicEl.querySelector('.topic-title-display')?.textContent || '';
+            const isBlueprint = topicEl.__topicData?.creatorSource === 'feature:Blueprint'
+                || /^\[蓝图[:：]/.test(String(title).trim());
+            const looksUnread = topicEl.__topicData?.unread === true
+                || topicEl.classList.contains('has-unread-topic')
+                || Boolean(topicEl.querySelector('.topic-unread-indicator, .unread-badge'));
+            if (isBlueprint && looksUnread && agentId && topicId) {
+                void markBlueprintTopicRead({ agentId, topicId, topicEl });
+            }
+        });
+    }
+
+    // 主窗口桥接（S1.2e）：代主进程蓝图模块调用既有 chatAPI.topicAdmission* / interruptVcpRequest，无需修改 main.js。
+    if (!window.__blueprintMainBridgeInstalled
+        && typeof chatAPI.onBlueprintMainBridgeCommand === 'function'
+        && typeof chatAPI.blueprintMainBridgeReply === 'function') {
+        window.__blueprintMainBridgeInstalled = true;
+        chatAPI.onBlueprintMainBridgeCommand(async ({ requestId, action, payload } = {}) => {
+            if (!requestId) return;
+            try {
+                let data;
+                if (action === 'admission-submit') {
+                    if (typeof chatAPI.topicAdmissionSubmit !== 'function') throw new Error('topicAdmissionSubmit 不可用');
+                    data = await chatAPI.topicAdmissionSubmit(payload);
+                } else if (action === 'admission-resume') {
+                    if (typeof chatAPI.topicAdmissionResume !== 'function') throw new Error('topicAdmissionResume 不可用');
+                    data = await chatAPI.topicAdmissionResume(payload);
+                } else if (action === 'admission-cancel-pending') {
+                    if (typeof chatAPI.topicAdmissionCancelPending !== 'function') throw new Error('topicAdmissionCancelPending 不可用');
+                    data = await chatAPI.topicAdmissionCancelPending(payload);
+                } else if (action === 'interrupt-vcp-request') {
+                    if (typeof chatAPI.interruptVcpRequest !== 'function') throw new Error('interruptVcpRequest 不可用');
+                    data = await chatAPI.interruptVcpRequest(payload);
+                } else if (action === 'open-topic') {
+                    const { agentId, topicId } = payload || {};
+                    if (!agentId || !topicId) throw new Error('缺少 agentId 或 topicId');
+                    await markBlueprintTopicRead({ agentId, topicId });
+                    if (refs?.currentSelectedItem?.get?.()?.id !== agentId) {
+                        const item = itemListManager?.findItemById?.(agentId, 'agent');
+                        if (!item) throw new Error(`主窗口未找到 Agent: ${agentId}`);
+                        await chatManager?.selectItem?.(item.id, 'agent', item.name, item.avatarUrl, item.config || item);
+                    }
+                    if (refs?.currentTopicId?.get?.() !== topicId) {
+                        await chatManager?.selectTopic?.(topicId);
+                    }
+                    await itemListManager?.refreshUnreadCounts?.();
+                    data = { opened: true, agentId, topicId };
+                } else if (action === 'flowlock-recover') {
+                    await window.flowlockManager?.recoverPendingRequests?.();
+                    data = { recovered: true };
+                } else if (action === 'flowlock-stop') {
+                    const agentId = payload?.agentId;
+                    if (agentId && window.flowlockManager?.isAgentLocked?.(agentId)) {
+                        await window.flowlockManager.stop(agentId);
+                        data = { stopped: true, agentId };
+                    } else {
+                        data = { stopped: false, agentId: agentId || '' };
+                    }
+                } else {
+                    throw new Error(`未知蓝图主窗口桥接动作: ${action}`);
+                }
+                await chatAPI.blueprintMainBridgeReply(requestId, { ok: true, data });
+            } catch (error) {
+                await chatAPI.blueprintMainBridgeReply(requestId, {
+                    ok: false,
+                    error: error?.message || String(error),
+                });
+            }
+        });
+        chatAPI.blueprintMainBridgeReady?.().catch?.(() => {});
+    }
+}
