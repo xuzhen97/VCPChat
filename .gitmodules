@@ -1,0 +1,6 @@
+[submodule "refs/blueprint"]
+	path = refs/blueprint
+	url = https://github.com/xuzhen97/blueprint.git
+	branch = main
+	shallow = true
+	ignore = dirty
