@@ -918,6 +918,13 @@ export const chatManager = (() => {
      * This is a private helper function.
      */
     function _saveLastOpenState() {
+        // 蓝图嵌入视图（main.html?embed=blueprint）只是节点话题的镜像宿主：它随蓝图节点
+        // 切换话题，绝不能覆写共享 session.json 的 lastOpen*，否则会把主窗口的「上次打开话题」带跑。
+        const embedMode = typeof window !== 'undefined'
+            && new URLSearchParams(window.location?.search || '').get('embed') === 'blueprint';
+        if (embedMode) {
+            return Promise.resolve({ success: false, skipped: true, reason: 'blueprint-embed' });
+        }
         const currentSelectedItem = currentSelectedItemRef.get();
         const currentTopicId = currentTopicIdRef.get();
         if (currentSelectedItem && currentSelectedItem.id) {

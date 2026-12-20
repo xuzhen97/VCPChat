@@ -31,7 +31,7 @@ function createFixture(options = {}) {
         <button id="sendMessageBtn"></button>
         <button id="attachFileBtn"></button>
         <ul class="topic-list" id="topicList"></ul>
-    </body></html>`, { runScripts: 'outside-only', url: 'https://vcpchat.local/' });
+    </body></html>`, { runScripts: 'outside-only', url: options.url || 'https://vcpchat.local/' });
     const { window } = dom;
     window.buildDefaultMessageContent = async ({ message }) => [{
         type: 'text',
@@ -1723,5 +1723,20 @@ test('ordinary send preflight counts expanded text before compaction or admissio
         } finally {
             fixture.dom.window.close();
         }
+    }
+});
+
+
+test('blueprint embed view does not overwrite the shared lastOpen session state', async () => {
+    const fixture = createFixture({ url: 'https://vcpchat.local/?embed=blueprint' });
+    try {
+        const selected = fixture.chatManager.selectItem('agent-a', 'agent', 'Agent A', null, fixture.configs['agent-a']);
+        await new Promise(resolve => setImmediate(resolve));
+        fixture.topicRequests.get('agent-a').resolve(fixture.configs['agent-a'].topics);
+        await selected;
+        assert.equal(fixture.state().topicId, 'topic-a');
+        assert.equal(fixture.savedSettings.length, 0, 'blueprint embed view must not write shared session.json');
+    } finally {
+        fixture.dom.window.close();
     }
 });

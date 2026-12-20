@@ -131,6 +131,35 @@ test('flowlock automatically stops when receiving upstream error reply with [ERR
     assert.ok(errorToast, '应当弹出错误级别的中断通知');
 });
 
+test('flowlock treats [UPSTREAM_ERROR] replies as upstream errors and stops the lock', async () => {
+    const env = createFlowlockEnvironment();
+    const { manager, protocol } = env;
+    const upstreamError = '[UPSTREAM_ERROR] 上游API返回状态码 500，错误信息: {"error":{"message":"failed to apply raw request middlewares: skip candidate by circuit breaker"}}';
+
+    // 协议层同样识别：错误信封里即使夹带控制指令也绝不解析
+    const parsed = protocol.parse(`${upstreamError}\n[[Flowlock::Start]]`);
+    assert.equal(parsed.isUpstreamError, true);
+    assert.equal(parsed.shouldStart, false);
+    assert.equal(parsed.hasCommands, false);
+
+    await manager.start('agent-test', 'topic-test', { startImmediately: false });
+    const session = manager.sessions.get('agent-test');
+    session.activeMessageId = 'msg-500';
+
+    await manager.handleFinalizedMessage({
+        type: 'end',
+        messageId: 'msg-500',
+        context: { agentId: 'agent-test', topicId: 'topic-test', isGroupMessage: false },
+        content: upstreamError,
+        finishReason: 'stop'
+    });
+
+    assert.equal(manager.isAgentLocked('agent-test'), false);
+    assert.equal(session.status, 'stopped');
+    assert.equal(session.completionReason, 'upstream_error');
+    assert.equal(session.lastError, upstreamError);
+});
+
 test('inactive flowlock does not start on upstream error even if message contains start directive', async () => {
     const env = createFlowlockEnvironment();
     const { manager } = env;

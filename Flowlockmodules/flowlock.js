@@ -459,7 +459,9 @@ class FlowlockManager {
             }
         }
 
-        const isUpstreamError = typeof content === 'string' && /^\s*\[ERROR\]/i.test(content);
+        // 上游错误信封既可能是 [ERROR]（代理层），也可能是 [UPSTREAM_ERROR]（VCP 500 信封）。
+        // 两者都必须熔断心流锁，否则 500 会以「正常回复」身份无限续写刷屏。
+        const isUpstreamError = typeof content === 'string' && /^\s*\[(?:UPSTREAM_)?ERROR\]/i.test(content);
 
         // TopicSponsor 请求只能在当前 assistant 最终回复完整落盘后认领。
         // 支持单聊自建、单聊跨伙伴派发以及群聊向私聊派发；错误完成不消费请求，保留为 pending 供后续恢复。

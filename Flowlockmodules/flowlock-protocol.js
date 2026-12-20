@@ -242,7 +242,8 @@
 
     function parse(rawText, options = {}) {
         const text = typeof rawText === 'string' ? rawText : '';
-        const isUpstreamError = /^\s*\[ERROR\]/i.test(text);
+        // 上游错误信封既可能是 [ERROR]（代理层），也可能是 [UPSTREAM_ERROR]（VCP 500 信封）。
+        const isUpstreamError = /^\s*\[(?:UPSTREAM_)?ERROR\]/i.test(text);
         const safeText = isUpstreamError ? '' : createSafeScanText(text);
         const commands = [];
         const ranges = [];
