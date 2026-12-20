@@ -36,6 +36,134 @@ function statusIconSvg(status) {
     return `<svg class="bp-node-spine-icon" viewBox="0 0 18 18" aria-hidden="true" data-status-icon="${STATUS_ICON[status] ? status : 'idle'}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
 }
 
+// N13：节点卡片头部工具区的心流锁开关。closed=已开启/占用，open=未开启。
+function lockIconSvg(closed) {
+    return closed
+        ? `<svg viewBox="0 0 18 18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="8" width="11" height="7" rx="1.5"/><path d="M6 8V5.5a3 3 0 0 1 6 0V8"/></svg>`
+        : `<svg viewBox="0 0 18 18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="8" width="11" height="7" rx="1.5"/><path d="M6 8V5.5a3 3 0 0 1 5.6-1.5"/></svg>`;
+}
+
+function flowlockLockIsClosed(state) {
+    return state === 'on' || state === 'active' || state === 'busy';
+}
+
+// N13：Flowlock 运行态缓存（agentId -> { locked, topicId, at }），仅用于锁按钮的占用/等待回显。
+const flowlockRuntime = new Map();
+let flowlockRuntimeWorkId = '';
+let flowlockRuntimeBusy = false;
+
+function flowlockLockState(node) {
+    if (!node || node.nodeType === 'external') return 'blocked';
+    if (!node.flowlock?.enabled) return 'off';
+    const rt = flowlockRuntime.get(node.agentId);
+    if (!rt || !rt.locked) return 'on';
+    return rt.topicId === node.topicId ? 'active' : 'busy';
+}
+
+function flowlockLockTitle(node, state) {
+    if (state === 'blocked') return '外部 CLI 节点不支持心流锁';
+    if (state === 'off') return '开启心流锁：终稿落盘后自动续跑（同一 Agent 同时仅一路）';
+    if (state === 'active') return '心流锁占用中：该 Agent 的心流会话正在本节点运行';
+    if (state === 'busy') return '心流锁等待中：该 Agent 的心流会话正在其他话题运行，空闲后自动接管';
+    return '心流锁已开启：点击关闭';
+}
+
+async function refreshFlowlockRuntime(force = false) {
+    if (!activeWork || flowlockRuntimeBusy) return;
+    const agents = [...new Set((activeWork.nodes || [])
+        .filter((n) => n && n.nodeType !== 'external' && n.flowlock?.enabled)
+        .map((n) => n.agentId))];
+    const now = Date.now();
+    const due = agents.filter((agentId) => force
+        || !flowlockRuntime.has(agentId)
+        || now - (flowlockRuntime.get(agentId)?.at || 0) > 2000);
+    if (!due.length) return;
+    flowlockRuntimeBusy = true;
+    try {
+        await Promise.all(due.map(async (agentId) => {
+            try {
+                const res = await api?.blueprintFlowlockStatus?.({ agentId });
+                if (res?.success) {
+                    flowlockRuntime.set(agentId, {
+                        locked: Boolean(res.data?.locked),
+                        topicId: res.data?.topicId || '',
+                        at: Date.now(),
+                    });
+                }
+            } catch {
+                // 查询失败保持旧运行态，不打断画布渲染。
+            }
+        }));
+        applyFlowlockRuntimeToDom();
+    } finally {
+        flowlockRuntimeBusy = false;
+    }
+}
+
+function applyFlowlockRuntimeToDom() {
+    document.querySelectorAll('.bp-card-lock[data-node-id]').forEach((btn) => {
+        const node = (activeWork?.nodes || []).find((n) => n && n.id === btn.dataset.nodeId);
+        if (!node) return;
+        const state = flowlockLockState(node);
+        btn.dataset.lock = state;
+        btn.title = flowlockLockTitle(node, state);
+        btn.setAttribute('aria-label', state === 'off' ? '开启心流锁' : '心流锁');
+        btn.innerHTML = lockIconSvg(flowlockLockIsClosed(state));
+    });
+}
+
+// N13：节点卡片与信息面板共用的心流锁开关；同 Agent 冲突时询问是否接管（关闭旧路并停止其会话）。
+async function toggleNodeFlowlock(node, { enabled, heartbeatSeconds, prompt } = {}) {
+    if (!activeWork || !node) return null;
+    if (node.nodeType === 'external') {
+        setFeedback($('bp-studio-feedback'), '外部 CLI 节点不支持心流锁', 'error');
+        return null;
+    }
+    const nextEnabled = typeof enabled === 'boolean' ? enabled : !node.flowlock?.enabled;
+    let takeover = false;
+    if (nextEnabled) {
+        const conflict = (activeWork.nodes || []).find((n) => (
+            n && n.id !== node.id && n.agentId === node.agentId && n.flowlock?.enabled === true
+        ));
+        if (conflict) {
+            const ok = window.confirm(
+                `同一 Agent「${node.agentName || node.agentId}」的心流锁已由节点「${conflict.code ? `${conflict.code} ` : ''}${conflict.name}」占用。\n\n`
+                + '是否接管？接管会关闭该节点的心流锁，并停止该 Agent 当前的心流会话（不影响正在输出的本轮内容）。'
+            );
+            if (!ok) return null;
+            takeover = true;
+        }
+    }
+    const basePayload = {
+        workspacePath: activeWork.workspace.path,
+        workId: activeWork.id,
+        nodeId: node.id,
+        enabled: nextEnabled,
+        heartbeatSeconds: typeof heartbeatSeconds === 'number' ? heartbeatSeconds : (node.flowlock?.heartbeatSeconds || 10),
+        prompt: typeof prompt === 'string' ? prompt : (node.flowlock?.prompt || ''),
+    };
+    let res = await api?.blueprintSetNodeFlowlock?.({ ...basePayload, takeover });
+    // N13：冲突可能来自其他蓝图工作（不在当前画布缓存里），后端以 agentId 级单例拒绝时同样提供接管确认。
+    if (!res?.success && nextEnabled && !takeover && /占用/.test(String(res?.message || ''))) {
+        const ok = window.confirm(`${res.message}\n\n是否接管？接管会关闭占用节点的心流锁，并停止该 Agent 当前的心流会话。`);
+        if (ok) res = await api?.blueprintSetNodeFlowlock?.({ ...basePayload, takeover: true });
+    }
+    if (!res?.success) {
+        setFeedback($('bp-studio-feedback'), res?.message || '更新心流锁失败', 'error');
+        return null;
+    }
+    activeWork = res.data;
+    renderActiveWork(activeWork);
+    void refreshFlowlockRuntime(true);
+    if (nextEnabled && res.takeoverFrom) {
+        const from = res.takeoverFrom;
+        setFeedback($('bp-studio-feedback'), `已接管心流锁：节点「${from.code ? `${from.code} ` : ''}${from.name}」已关闭`, 'ok');
+    } else {
+        setFeedback($('bp-studio-feedback'), nextEnabled ? '已开启心流锁：终稿落盘后自动续跑' : '已关闭心流锁', 'ok');
+    }
+    return res;
+}
+
 let cachedWorkspaces = [];
 let cachedAgents = [];
 let cachedModels = [];
@@ -1376,11 +1504,13 @@ function buildNodeCard(node) {
         : (node.model || (agentObj?.model ? `默认:${agentObj.model}` : '默认模型'));
 
     card.innerHTML = `
-        <div class="bp-node-spine" aria-hidden="true">${statusIconSvg(node.status)}</div>
+        <div class="bp-node-spine">${statusIconSvg(node.status)}</div>
         <div class="bp-node-body">
             <header class="bp-node-head">
                 <span class="bp-node-num"></span>
-                <span class="bp-status-chip"></span>
+                <span class="bp-node-head-tools">
+                    <span class="bp-status-chip"></span>
+                </span>
             </header>
             <div class="bp-node-identity">
                 <h4 class="bp-node-title"></h4>
@@ -1404,6 +1534,26 @@ function buildNodeCard(node) {
     const chip = card.querySelector('.bp-status-chip');
     chip.textContent = formatStatus(node.status);
     chip.dataset.status = node.status || 'idle';
+
+    // N13：卡片头部工具区的心流锁开关（外部 CLI 节点禁用）。
+    const lockState = flowlockLockState(node);
+    const lockBtn = document.createElement('button');
+    lockBtn.type = 'button';
+    lockBtn.className = 'bp-card-lock';
+    lockBtn.dataset.lock = lockState;
+    lockBtn.dataset.nodeId = node.id;
+    lockBtn.title = flowlockLockTitle(node, lockState);
+    lockBtn.setAttribute('aria-label', lockState === 'off' ? '开启心流锁' : '心流锁');
+    lockBtn.innerHTML = lockIconSvg(flowlockLockIsClosed(lockState));
+    if (lockState === 'blocked') {
+        lockBtn.disabled = true;
+    } else {
+        lockBtn.addEventListener('click', (event) => {
+            event.stopPropagation();
+            void toggleNodeFlowlock(node);
+        });
+    }
+    card.querySelector('.bp-node-head-tools')?.appendChild(lockBtn);
     card.querySelector('.bp-chip-agent').textContent = isExternal
         ? `本地 CLI · ${node.external?.mode || 'analyze'}`
         : (node.agentName || node.agentId);
@@ -1533,7 +1683,7 @@ function buildNodeCard(node) {
             event.stopPropagation();
             void triggerDeleteNode(node);
         });
-        card.querySelector('.bp-node-head').appendChild(delBtn);
+        card.querySelector('.bp-node-head-tools').appendChild(delBtn);
     }
 
     card.addEventListener('click', () => {
@@ -1602,6 +1752,7 @@ function renderCanvasNodes() {
         treeRoot.appendChild(renderTreeBranch(root, childrenMap));
     }
     requestAnimationFrame(drawBlueprintWires);
+    void refreshFlowlockRuntime();
 }
 
 function populateDrawerModelSelect(node) {
@@ -2089,7 +2240,7 @@ function renderDrawerInfo(node) {
         const flowlockNote = $('bp-info-flowlock-note');
         if (flowlockNote) {
             const conflictText = (!isExternal && !flowlock.enabled && flowlockConflict)
-                ? `同一 Agent 已由「${flowlockConflict.code ? `${flowlockConflict.code} ` : ''}${flowlockConflict.name}」开启 Flowlock，同时只能挂接一路。`
+                ? `同一 Agent 已由「${flowlockConflict.code ? `${flowlockConflict.code} ` : ''}${flowlockConflict.name}」开启 Flowlock；开启时可选择接管（会关闭该节点的心流锁并停止其会话）。`
                 : '';
             flowlockNote.textContent = conflictText;
             flowlockNote.hidden = !conflictText;
@@ -3768,6 +3919,10 @@ async function openNodeDrawer({ forceReload = false } = {}) {
 
 function renderActiveWork(work) {
     activeWork = work || null;
+    if (flowlockRuntimeWorkId !== (activeWork?.id || '')) {
+        flowlockRuntimeWorkId = activeWork?.id || '';
+        flowlockRuntime.clear();
+    }
     const homeView = $('bp-home-view');
     const studioView = $('bp-studio-view');
     const crumb = $('bp-work-crumb');
@@ -4446,29 +4601,19 @@ function wireActions() {
     const applyNodeFlowlock = async (patch) => {
         const node = activeWork?.nodes?.find((n) => n && n.id === selectedNodeId);
         if (!node) return null;
-        const res = await api?.blueprintSetNodeFlowlock?.({
-            workspacePath: activeWork.workspace.path,
-            workId: activeWork.id,
-            nodeId: node.id,
-            ...readFlowlockForm(),
-            ...patch,
-        });
-        if (!res?.success) {
-            setFeedback($('bp-studio-feedback'), res?.message || '更新 Flowlock 设置失败', 'error');
-            return null;
-        }
-        activeWork = res.data;
-        renderActiveWork(activeWork);
-        return res;
+        return toggleNodeFlowlock(node, { ...readFlowlockForm(), ...patch });
     };
     $('bp-info-flowlock-enabled')?.addEventListener('change', async (event) => {
         const enabled = Boolean(event.target.checked);
-        const res = await applyNodeFlowlock({ enabled });
-        if (!res) {
+        const node = activeWork?.nodes?.find((n) => n && n.id === selectedNodeId);
+        if (!node) {
             event.target.checked = !enabled;
             return;
         }
-        setFeedback($('bp-studio-feedback'), enabled ? '已开启单路 Flowlock：终稿落盘后自动挂接心流' : '已关闭单路 Flowlock', 'ok');
+        const res = await toggleNodeFlowlock(node, { enabled, ...readFlowlockForm() });
+        if (!res) {
+            event.target.checked = !enabled;
+        }
     });
     for (const id of ['bp-info-flowlock-heartbeat', 'bp-info-flowlock-prompt']) {
         $(id)?.addEventListener('change', async () => {
@@ -5083,9 +5228,12 @@ function wireBlueprintEvents() {
                 if (inboxCount > 0) extras.push(`生成 ${inboxCount} 项待审批/提问`);
                 if (noteReplied > 0) extras.push(`回执 ${noteReplied} 张纸条`);
                 if (noteDispatched > 0) extras.push(`派发 ${noteDispatched} 张纸条`);
-                const msg = extras.length > 0
-                    ? `节点已完成本轮回复（${extras.join('、')}）并写入控制话题回执`
-                    : '节点已完成本轮回复并写入控制话题回执';
+                // N14：仅关键事件才回执控制话题，反馈文案按 receiptPosted 如实显示
+                const receiptPosted = event.receiptPosted === true;
+                const extrasText = extras.length > 0 ? `（${extras.join('、')}）` : '';
+                const msg = receiptPosted
+                    ? `节点已完成本轮回复${extrasText}，已写入关键事件回执`
+                    : `节点已完成本轮回复${extrasText}`;
                 setFeedback($('bp-studio-feedback'), msg, 'ok');
             } else if (event.status === 'error') {
                 setFeedback($('bp-studio-feedback'), event.error || '节点执行报错', 'error');
@@ -5144,7 +5292,13 @@ async function bootstrap() {
     wireCanvasPanZoom();
     wireDrawerResizer();
     wireActions();
+    // N13：Flowlock 运行态定时收敛（主窗口手动开/停心流后，锁按钮的占用/等待态也能回显）
+    const flowlockRuntimeTimer = setInterval(() => {
+        if (typeof document !== 'undefined' && document.hidden) return;
+        void refreshFlowlockRuntime();
+    }, 5000);
     window.addEventListener('pagehide', () => {
+        clearInterval(flowlockRuntimeTimer);
         attachmentCtrl?.dispose?.();
         createDescAttachmentCtrl?.dispose?.();
         editDescAttachmentCtrl?.dispose?.();

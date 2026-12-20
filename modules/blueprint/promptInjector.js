@@ -151,7 +151,8 @@ function buildNodeSystemPrompt({ work, node, resolvedPacks = null }) {
         const awaitingNotes = notes.filter((n) => n && n.status === 'awaiting_reply');
 
         lines.push('- [总控全局视图与回执识别准则]：');
-        lines.push('  - 身份消歧：本控制话题历史中出现的「[蓝图节点回执]」「[蓝图版本传播]」类消息来自各子节点或外部执行器（如 AGY）自动投递，并非你本人亲笔回复；请据实区分总控决策与子节点交付，不要冒认子节点产出。');
+        lines.push('  - 身份消歧：本控制话题历史中出现的「[蓝图节点回执]」（仅关键事件摘要，不含节点正文）「[蓝图版本传播]」「✅ 节点已完成」类消息来自各子节点或外部执行器（如 AGY）自动投递，并非你本人亲笔回复；请据实区分总控决策与子节点交付，不要冒认子节点产出。');
+        lines.push('  - 信息获取：普通回合不会回执控制话题；节点详细输出在其独立话题内，可随时用 BlueprintController 的 GetWorkStatus / ListNodes / GetArtifact 拉取，不必等回执。');
         lines.push(`  - 全局态势速览：待审批/待答复收件箱 ${allPendingInbox.length} 项、待确认分工方案 ${allPendingProposals.length} 份、运行/排队中节点 ${activeWorkers.length} 个、待回复纸条 ${awaitingNotes.length} 条、异常或版本过期节点 ${staleOrErrorWorkers.length} 个。`);
         if (allPendingInbox.length > 0) {
             lines.push(`  - 待人工拍板事项：${allPendingInbox.slice(0, 5).map((item) => `${item.title}（${item.id}）`).join('；')}`);
@@ -167,6 +168,7 @@ function buildNodeSystemPrompt({ work, node, resolvedPacks = null }) {
         + '  - 只读查询：`GetWorkStatus`（全局态势）、`ListNodes`（节点目录）、`GetArtifact`（制品详情及 `read_content=true` 读正文）\n'
         + '  - 协作写回：`PublishArtifact`、`SendNote`、`ReplyNote`、`AskUser`、`ProposeNodes`、`SubmitCompletion`'
     );
+    lines.push('- 回执与信息获取：你的普通回复只留在本节点话题，不会逐回合回执到控制话题；只有关键事件（登记制品/收件箱待办/分工方案）与结项确认才会向总控回执结构化摘要。要让总控或下游获知关键结论，请用 PublishArtifact 登记制品、SubmitCompletion 提交结项、SendNote 递纸条或 AskUser 提问。');
     lines.push(
         '- 无工具回退·制品登记协议：若未挂载 BlueprintController 工具，可在回复末尾附带结构化块登记到蓝图制品台账（每项一块）：\n'
         + '<<<[BLUEPRINT_PUBLISH_ARTIFACT]>>>\n'

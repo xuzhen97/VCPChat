@@ -373,6 +373,62 @@ test('S3.3 setNodeFlowlock：外部节点拒绝、同 Agent 单例、关闭后�
     }
 });
 
+test('N13 setNodeFlowlock takeover：同 Agent 冲突选择接管时关闭旧路并回传 takeoverFrom，旧路保留心跳与提示词', async () => {
+    const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vcp-bp-flowlock-takeover-'));
+    const wsPath = path.join(baseDir, 'ws-takeover');
+    const appDataRoot = path.join(baseDir, 'AppData');
+    await fs.mkdir(wsPath, { recursive: true });
+    try {
+        let seq = 0;
+        const createTopic = async (opts) => ({ success: true, scope: { itemType: 'agent', itemId: opts.agentId, topicId: `topic_${++seq}` }, topic: { id: `topic_${seq}` } });
+        const work = await projectStore.createWork({
+            workspace: { id: 'ws_1', alias: '接管', path: wsPath, enabled: true }, name: 'Flowlock 接管', goal: '',
+            controllerAgentId: 'agent_ctrl', controllerAgentName: '总控', createTopic, appDataRoot,
+        });
+        const base = { workspacePath: wsPath, workId: work.id, appDataRoot };
+        const n1 = (await projectStore.addInternalNode({ ...base, name: '旧路', description: '', agentId: 'agent_worker', agentName: '策划', createTopic })).node;
+        const n2 = (await projectStore.addInternalNode({ ...base, name: '新路', description: '', agentId: 'agent_worker', agentName: '策划', createTopic })).node;
+
+        await projectStore.setNodeFlowlock({ ...base, nodeId: n1.id, enabled: true, heartbeatSeconds: 45, prompt: '旧路提示' });
+        const res = await projectStore.setNodeFlowlock({ ...base, nodeId: n2.id, enabled: true, heartbeatSeconds: 15, prompt: '新路提示', takeover: true });
+        assert.equal(res.node.id, n2.id);
+        assert.equal(res.node.flowlock.enabled, true);
+        assert.equal(res.node.flowlock.heartbeatSeconds, 15);
+        assert.equal(res.takeoverFrom.id, n1.id);
+        assert.equal(res.takeoverFrom.name, '旧路');
+        assert.equal(res.takeoverFrom.agentId, 'agent_worker');
+        assert.equal(res.takeoverFrom.topicId, n1.topicId);
+
+        const state = await projectStore.readWorkState(wsPath, work.id);
+        const oldRoute = state.nodes.find((n) => n.id === n1.id);
+        assert.equal(oldRoute.flowlock.enabled, false, '接管后旧路必须关闭');
+        assert.equal(oldRoute.flowlock.heartbeatSeconds, 45, '旧路保留心跳参数');
+        assert.equal(oldRoute.flowlock.prompt, '旧路提示', '旧路保留提示词');
+        assert.equal(state.nodes.filter((n) => n.flowlock?.enabled === true).length, 1, '同一 Agent 仍严格单例');
+
+        // N13：同工作区跨工作单例——另一个蓝图工作里同 Agent 的 Flowlock 也算占用
+        const work2 = await projectStore.createWork({
+            workspace: { id: 'ws_1', alias: '接管', path: wsPath, enabled: true }, name: 'Flowlock 接管-跨工作', goal: '',
+            controllerAgentId: 'agent_ctrl', controllerAgentName: '总控', createTopic, appDataRoot,
+        });
+        const base2 = { workspacePath: wsPath, workId: work2.id, appDataRoot };
+        const n3 = (await projectStore.addInternalNode({ ...base2, name: '跨工作节点', description: '', agentId: 'agent_worker', agentName: '策划', createTopic })).node;
+        await assert.rejects(
+            () => projectStore.setNodeFlowlock({ ...base2, nodeId: n3.id, enabled: true }),
+            /单例.*新路/
+        );
+        const cross = await projectStore.setNodeFlowlock({ ...base2, nodeId: n3.id, enabled: true, takeover: true });
+        assert.equal(cross.takeoverFrom.id, n2.id);
+        assert.equal(cross.takeoverFrom.workId, work.id);
+        const stateAfterCross = await projectStore.readWorkState(wsPath, work.id);
+        assert.equal(stateAfterCross.nodes.find((n) => n.id === n2.id).flowlock.enabled, false, '跨工作接管后旧工作节点关闭');
+        const state2 = await projectStore.readWorkState(wsPath, work2.id);
+        assert.equal(state2.nodes.find((n) => n.id === n3.id).flowlock.enabled, true);
+    } finally {
+        await rmRetry(baseDir);
+    }
+});
+
 test('S3.3 节点 Flowlock 挂接：start 写 pending 请求，onTurnPersisted 触发 onTriggerFlowlock，pause 置 rejected 并回调 onStopFlowlock', async () => {
     const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vcp-bp-flowlock-runner-'));
     const wsPath = path.join(baseDir, 'ws-fl');

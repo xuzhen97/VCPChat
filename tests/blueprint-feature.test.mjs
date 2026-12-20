@@ -728,7 +728,7 @@ test('S3.3 重启恢复与单路 Flowlock：preload/index 通道注册、工作�
     assert.match(indexSrc, /keepExternalAliveOnExit: payload\.keepExternalAliveOnExit/, 'WORK_SETTINGS 应透传 keepExternalAliveOnExit');
     assert.match(indexSrc, /clear\(\{ keepDetachedJobs: Boolean\(latestWorkSettings\?\.keepExternalAliveOnExit\) \}\)/, 'dispose 应按设置决定是否保留 detached 任务');
     assert.match(indexSrc, /onTriggerFlowlock: \(agentId, topicId\) => triggerMainFlowlock\('flowlock-recover'/);
-    assert.match(indexSrc, /onStopFlowlock: \(agentId\) => triggerMainFlowlock\('flowlock-stop'/);
+    assert.match(indexSrc, /onStopFlowlock: \(agentId, topicId\) => triggerMainFlowlock\('flowlock-stop', \{ agentId, topicId \}\)/);
 
     const mainRendererSrc = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'index.js'), 'utf8');
     assert.match(mainRendererSrc, /action === 'flowlock-recover'/);
@@ -764,6 +764,39 @@ test('S3.3 重启恢复与单路 Flowlock：preload/index 通道注册、工作�
 
     const manifest = JSON.parse(fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'feature.json'), 'utf8'));
     assert.ok(manifest.tests.includes('tests/blueprint-recovery.test.mjs'), 'feature.json 应注册 S3.3 恢复单测');
+});
+
+test('N13 节点心流锁按钮与冲突治理：锁按钮五态、flowlock-status 回显、takeover 接管接线完整', () => {
+    const bpIndex = require('../modules/blueprint/index.js');
+    assert.equal(bpIndex.FLOWLOCK_STATUS, 'blueprint:flowlock-status');
+    assert.ok(preloadApi.api.blueprintFlowlockStatus, '缺少 preload API: blueprintFlowlockStatus');
+
+    const indexSrc = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'index.js'), 'utf8');
+    assert.match(indexSrc, /handleChannel\(FLOWLOCK_STATUS,/);
+    assert.match(indexSrc, /takeover: Boolean\(payload\.takeover\)/);
+    assert.match(indexSrc, /res\.takeoverFrom/);
+    assert.match(indexSrc, /armNodeFlowlockRequest\(res\.node, initialMessageId\)/, '运行中节点开启 Flowlock 应立即挂接请求');
+
+    const mainRendererSrc = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'index.js'), 'utf8');
+    assert.match(mainRendererSrc, /action === 'flowlock-status'/);
+    assert.match(mainRendererSrc, /isAgentLocked\?\.\(agentId\)/);
+    assert.match(mainRendererSrc, /lockedTopicId === topicId/, 'flowlock-stop 应校验锁在目标话题上，防误停');
+
+    const windowSrc = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'window.js'), 'utf8');
+    assert.match(windowSrc, /bp-card-lock/);
+    assert.match(windowSrc, /class="bp-node-head-tools"/, '节点卡片头部应提供右侧工具区');
+    assert.match(windowSrc, /bp-node-head-tools'\)\?\.appendChild\(lockBtn\)/, '锁按钮应挂在卡片头部工具区');
+    assert.doesNotMatch(windowSrc, /bp-node-spine'\)\?\.appendChild\(lockBtn\)/, '锁按钮不应再挂进状态脊');
+    assert.match(windowSrc, /function flowlockLockState\(node\)/);
+    assert.match(windowSrc, /async function toggleNodeFlowlock\(node/);
+    assert.match(windowSrc, /takeover = true/);
+    assert.match(windowSrc, /blueprintFlowlockStatus/);
+
+    const css = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'blueprint.css'), 'utf8');
+    assert.match(css, /\.bp-card-lock\s*\{/);
+    assert.match(css, /\.bp-card-lock\[data-lock="active"\]/);
+    assert.match(css, /\.bp-card-lock\[data-lock="busy"\]/);
+    assert.match(css, /\.bp-card-lock\[data-lock="blocked"\]/);
 });
 
 test('vcpChatHost composer 状态机与 VCPChat 主程序对话框状态模型一致', async () => {

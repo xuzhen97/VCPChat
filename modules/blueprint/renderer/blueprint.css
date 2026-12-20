@@ -940,8 +940,10 @@ body {
 .bp-node-spine {
     flex: 0 0 20px;
     display: flex;
+    flex-direction: column;
     align-items: center;
     justify-content: center;
+    gap: 10px;
     background: var(--bp-st-idle);
     /* N11: 状态色均为中亮度饱和色，深色墨水在黄/绿/红上对比度优于白色 */
     color: rgba(6, 10, 16, 0.72);
@@ -986,6 +988,73 @@ body {
     to { transform: rotate(360deg); }
 }
 
+/* N13：卡片头部工具区内的 Flowlock 锁按钮（off/on/active/busy/blocked 五态） */
+.bp-card-lock {
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: transparent;
+    color: var(--bp-ink-3);
+    cursor: pointer;
+    transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.bp-card-lock svg {
+    width: 12px;
+    height: 12px;
+    display: block;
+}
+
+.bp-card-lock[data-lock="off"] { opacity: 0.62; }
+
+.bp-card-lock[data-lock="on"] {
+    opacity: 0.9;
+    color: var(--bp-accent);
+}
+
+.bp-card-lock[data-lock="active"] {
+    opacity: 1;
+    background: var(--bp-accent);
+    border-color: var(--bp-accent);
+    color: var(--bp-accent-ink);
+}
+
+.bp-card-lock[data-lock="busy"] {
+    opacity: 1;
+    color: var(--bp-accent);
+    border-color: var(--bp-accent);
+    animation: bp-lock-breathe 1.2s ease-in-out infinite;
+}
+
+.bp-card-lock[data-lock="blocked"] {
+    opacity: 0.22;
+    cursor: not-allowed;
+}
+
+.bp-card-lock:not(:disabled):hover {
+    opacity: 1;
+    color: var(--bp-accent);
+    background: var(--bp-surface);
+    border-color: var(--bp-line-strong);
+}
+
+.bp-card-lock[data-lock="active"]:not(:disabled):hover {
+    background: var(--bp-accent);
+    border-color: var(--bp-accent);
+    color: var(--bp-accent-ink);
+    filter: brightness(1.08);
+}
+
+@keyframes bp-lock-breathe {
+    0%, 100% { opacity: 0.4; }
+    50% { opacity: 1; }
+}
+
 .bp-node-body {
     flex: 1;
     min-width: 0;
@@ -1001,6 +1070,14 @@ body {
     padding: 8px 10px;
     background: var(--bp-header-tint);
     border-bottom: 1px solid var(--bp-line);
+}
+
+/* N13：卡片头部右侧工具区（状态芯片 + 心流锁 + 删除） */
+.bp-node-head-tools {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
 }
 
 .bp-node-num {

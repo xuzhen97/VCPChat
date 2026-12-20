@@ -116,6 +116,7 @@ export function install(context = {}) {
         id: 'blueprint',
         title: '蓝图工作台',
         kind: 'internal',
+        launchpadIcon: 'blueprint',
         iconSvg: ICON,
         openWindow,
         mount(container, app) {
@@ -202,16 +203,29 @@ export function install(context = {}) {
                     }
                     await itemListManager?.refreshUnreadCounts?.();
                     data = { opened: true, agentId, topicId };
+                } else if (action === 'flowlock-status') {
+                    const agentId = payload?.agentId;
+                    const mgr = window.flowlockManager;
+                    data = {
+                        agentId: agentId || '',
+                        locked: Boolean(agentId && mgr?.isAgentLocked?.(agentId)),
+                        topicId: (agentId && mgr?.getLockedTopicId?.(agentId)) || null,
+                    };
                 } else if (action === 'flowlock-recover') {
                     await window.flowlockManager?.recoverPendingRequests?.();
                     data = { recovered: true };
                 } else if (action === 'flowlock-stop') {
                     const agentId = payload?.agentId;
-                    if (agentId && window.flowlockManager?.isAgentLocked?.(agentId)) {
+                    const topicId = payload?.topicId || '';
+                    const lockedTopicId = agentId
+                        ? (window.flowlockManager?.getLockedTopicId?.(agentId) || null)
+                        : null;
+                    // N13：仅当该 Agent 的心流锁确实锁在目标话题上时才停止，避免误停其他话题的心流会话。
+                    if (agentId && lockedTopicId && (!topicId || lockedTopicId === topicId)) {
                         await window.flowlockManager.stop(agentId);
                         data = { stopped: true, agentId };
                     } else {
-                        data = { stopped: false, agentId: agentId || '' };
+                        data = { stopped: false, agentId: agentId || '', lockedTopicId };
                     }
                 } else {
                     throw new Error(`未知蓝图主窗口桥接动作: ${action}`);

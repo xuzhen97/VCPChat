@@ -1482,9 +1482,11 @@ async function updateWorkSettings({
 }
 
 /**
- * 配置可选单路 Flowlock（S3.3）：
+ * 配置可选单路 Flowlock（S3.3 / N13）：
  * - 严禁挂载在外部 CLI 节点上；
- * - 严格校验同一 Agent（agentId）同时最多只有 1 个节点开启 Flowlock（单例约束）。
+ * - 严格校验同一 Agent（agentId）同时最多只有 1 个节点开启 Flowlock（单例约束）；
+ * - 冲突时默认拒绝；takeover=true 则先关闭旧路（保留其心跳/提示词参数）再开启本节点，
+ *   并通过 takeoverFrom 回传旧节点身份，供调用方停止其心流会话。
  */
 async function setNodeFlowlock({
     workspacePath,
@@ -1494,6 +1496,7 @@ async function setNodeFlowlock({
     heartbeatSeconds = 10,
     prompt = '',
     appDataRoot = null,
+    takeover = false,
 } = {}) {
     const current = await readWorkState(workspacePath, workId);
     const target = current.nodes?.find((item) => item && item.id === nodeId);
@@ -1503,16 +1506,54 @@ async function setNodeFlowlock({
     if (enabled && target.nodeType === 'external') {
         throw new Error('外部 CLI 节点由本地执行器调度，不支持启用 VCPChat Flowlock');
     }
+    let conflict = null;
+    let conflictWorkId = current.id;
     if (enabled) {
-        const conflict = current.nodes.find((other) => (
+        conflict = current.nodes.find((other) => (
             other
             && other.id !== target.id
             && other.agentId === target.agentId
             && other.flowlock?.enabled === true
-        ));
-        if (conflict) {
+        )) || null;
+        if (!conflict) {
+            // N13：同工作区跨工作的 agentId 级单例——同一 Agent 不能在其他蓝图工作同时挂着 Flowlock。
+            try {
+                const siblings = await listWorksInWorkspace(current.workspace.path);
+                for (const summary of siblings) {
+                    if (!summary || summary.id === current.id) continue;
+                    const otherState = await readWorkState(current.workspace.path, summary.id).catch(() => null);
+                    if (!otherState) continue;
+                    const occupied = (otherState.nodes || []).find((n) => (
+                        n && n.agentId === target.agentId && n.flowlock?.enabled === true
+                    ));
+                    if (occupied) {
+                        conflict = occupied;
+                        conflictWorkId = otherState.id;
+                        break;
+                    }
+                }
+            } catch {
+                // 跨工作扫描失败不阻断本工作开关
+            }
+        }
+        if (conflict && !takeover) {
             throw new Error(`Flowlock 为 agentId 级单例，同一 Agent 同时只能挂接一路（当前已由「${conflict.code ? `${conflict.code} ` : ''}${conflict.name}」占用）`);
         }
+    }
+    if (conflict && takeover) {
+        // 接管：先释放旧路，保留其心跳/提示词参数，便于日后重新开启（可能位于其他蓝图工作）。
+        await updateNodeState({
+            workspacePath: current.workspace.path,
+            workId: conflictWorkId,
+            nodeId: conflict.id,
+            patch: {
+                flowlock: normalizeFlowlockConfig({
+                    enabled: false,
+                    heartbeatSeconds: conflict.flowlock?.heartbeatSeconds,
+                    prompt: conflict.flowlock?.prompt,
+                }),
+            },
+        });
     }
     const nextFlowlock = normalizeFlowlockConfig({
         enabled: Boolean(enabled),
@@ -1526,7 +1567,19 @@ async function setNodeFlowlock({
         patch: { flowlock: nextFlowlock },
     });
     await recordRecentWork(appDataRoot, res.state);
-    return res;
+    return {
+        ...res,
+        takeoverFrom: conflict
+            ? {
+                id: conflict.id,
+                workId: conflictWorkId,
+                code: conflict.code || '',
+                name: conflict.name || '',
+                agentId: conflict.agentId,
+                topicId: conflict.topicId,
+            }
+            : null,
+    };
 }
 
 /** 沿制品依赖图向下游进行版本过期传播（S1.6）：安全 BFS 防成环。 */

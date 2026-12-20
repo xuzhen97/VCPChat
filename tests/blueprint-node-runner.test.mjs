@@ -10,7 +10,7 @@ const require = createRequire(import.meta.url);
 const projectStore = require('../modules/blueprint/projectStore.js');
 const {
     createNodeRunner,
-    formatReceiptPreview,
+    buildTurnEventDigest,
     EXTERNAL_AGY_AVATAR_URL,
     BLUEPRINT_SYSTEM_AVATAR_URL,
 } = require('../modules/blueprint/nodeRunner.js');
@@ -48,7 +48,7 @@ async function createSampleWork(baseDir, { autoWake = false } = {}) {
     return { wsPath, state, node };
 }
 
-test('startNode 经中央入场推进，onTurnPersisted 回落 idle 并幂等写控制话题回执', async () => {
+test('startNode 经中央入场推进，onTurnPersisted 回落 idle 且普通回合不回执控制话题', async () => {
     const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vcp-bp-run-'));
     try {
         const { wsPath, state, node } = await createSampleWork(baseDir, { autoWake: false });
@@ -101,20 +101,18 @@ test('startNode 经中央入场推进，onTurnPersisted 回落 idle 并幂等写
         assert.equal(withImg.message.attachments.length, 1);
         assert.equal(submitted.at(-1).message.attachments[0].src, 'file:///C:/moodboard.png');
 
-        // 3. 模拟终稿落盘 chat:turn-persisted
+        // 3. 模拟终稿落盘 chat:turn-persisted：普通回复无硬事件 → 不逐回合回执控制话题（N14）
         const scope = { itemType: 'agent', itemId: node.agentId, topicId: node.topicId };
         await runner.onTurnPersisted(scope, { id: 'msg_done_1', role: 'assistant', content: '已完成格斗玩法提案。' });
         assert.equal(runner.getActiveMessageId(node.topicId), null);
+        assert.equal(submitted.length, 2);
+        assert.ok(!submitted.some((s) => s.scope.topicId === state.controlTopic.topicId));
+        const plainTurnEv = events.find((e) => e.type === 'turn-persisted' && e.messageId === 'msg_done_1');
+        assert.equal(plainTurnEv?.receiptPosted, false);
 
-        // 应写入控制话题且 triggerPolicy === 'none'（因为 autoWake=false）
-        assert.equal(submitted.length, 3);
-        assert.equal(submitted[2].scope.topicId, state.controlTopic.topicId);
-        assert.equal(submitted[2].triggerPolicy, 'none');
-        assert.match(submitted[2].message.content, /已完成格斗玩法提案/);
-
-        // 重复通知同一 messageId 幂等，不重复写控制话题
+        // 重复通知同一 messageId 幂等
         await runner.onTurnPersisted(scope, { id: 'msg_done_1', role: 'assistant', content: '已完成格斗玩法提案。' });
-        assert.equal(submitted.length, 3);
+        assert.equal(submitted.length, 2);
 
         const persisted = await projectStore.readWorkState(wsPath, state.id);
         const persistedWorker = persisted.nodes.find((n) => n.id === node.id);
@@ -126,7 +124,7 @@ test('startNode 经中央入场推进，onTurnPersisted 回落 idle 并幂等写
             { itemType: 'agent', itemId: 'agent_ctrl', topicId: state.controlTopic.topicId },
             { id: 'msg_root_1', role: 'assistant', content: '总控回复' }
         );
-        assert.equal(submitted.length, 3);
+        assert.equal(submitted.length, 2);
 
         // 并发上限校验：将上限设为 1，运行 N0 后再启动 N1 应被拦截
         await projectStore.updateWorkSettings({ workspacePath: wsPath, workId: state.id, maxConcurrentNodes: 1 });
@@ -198,7 +196,7 @@ test('pauseNode 携带 activeMessageId 调用 interruptTopic，resumeNode 调用
     }
 });
 
-test('原生 chat:stream-payload(end) 结合 historyQueue 轮询自动完成终稿回执（零依赖 chat:turn-persisted）', async () => {
+test('原生 chat:stream-payload(end) 结合 historyQueue 轮询自动完成终稿落盘（普通回合不回执控制话题）', async () => {
     const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vcp-bp-stream-end-'));
     try {
         const { wsPath, state, node } = await createSampleWork(baseDir, { autoWake: false });
@@ -245,19 +243,22 @@ test('原生 chat:stream-payload(end) 结合 historyQueue 轮询自动完成终�
         });
 
         const deadline = Date.now() + 2000;
-        while (submitted.length < 1 && Date.now() < deadline) {
+        let persisted = null;
+        while (Date.now() < deadline) {
+            persisted = events.find((ev) => ev.type === 'turn-persisted' && ev.messageId === 'msg_stream_end');
+            if (persisted) break;
             await new Promise((resolve) => setTimeout(resolve, 20));
         }
-        assert.equal(submitted.length, 1);
-        assert.equal(submitted[0].scope.topicId, state.controlTopic.topicId);
-        assert.match(submitted[0].message.content, /已完成流式渲染并正式写入历史/);
-        assert.ok(events.some((ev) => ev.type === 'turn-persisted' && ev.messageId === 'msg_stream_end'));
+        assert.ok(persisted, '应等来终稿落盘的 turn-persisted 事件');
+        assert.equal(persisted.receiptPosted, false);
+        // 普通文本回复无关键事件 → 零回执
+        assert.equal(submitted.length, 0);
     } finally {
         await fs.rm(baseDir, { recursive: true, force: true });
     }
 });
 
-test('节点单独设置 model 时经 getBackgroundTransport 携带覆盖模型执行并写入历史与控制话题回执', async () => {
+test('节点单独设置 model 时经 getBackgroundTransport 携带覆盖模型执行并写入历史（普通回合不回执控制话题）', async () => {
     const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vcp-bp-model-override-'));
     try {
         const wsPath = path.join(baseDir, 'ws-game');
@@ -358,9 +359,8 @@ test('节点单独设置 model 时经 getBackgroundTransport 携带覆盖模型�
         assert.equal(nodeMsgs[1].role, 'assistant');
         assert.match(nodeMsgs[1].content, /custom-vision-model/);
 
-        assert.equal(submitted.length, 2);
-        assert.equal(submitted[1].scope.topicId, state.controlTopic.topicId);
-        assert.match(submitted[1].message.content, /custom-vision-model/);
+        // 普通回复无硬事件 → 只有初始写入的 1 条（triggerPolicy='none'），不写控制话题回执
+        assert.equal(submitted.length, 1);
     } finally {
         await fs.rm(baseDir, { recursive: true, force: true });
     }
@@ -410,6 +410,8 @@ test('S1.3 助手终稿含 PublishArtifact 结构化块时幂等自动登记制�
         assert.equal(submitted.length, 1);
         assert.match(submitted[0].message.content, /已登记制品/);
         assert.match(submitted[0].message.content, /art\/style-contract\.json/);
+        // N14：回执只列关键事件摘要，不复读回复正文
+        assert.doesNotMatch(submitted[0].message.content, /已经完成美术风格规范并输出至工作区/);
     } finally {
         await fs.rm(baseDir, { recursive: true, force: true });
     }
@@ -1058,33 +1060,84 @@ if (printArg.includes('--slow-sleep')) {
     }
 });
 
-test('formatReceiptPreview 保留 Markdown 标题与列表换行并闭合截断代码块，回执头像不借用总控', async () => {
-    const raw = [
-        '### 核心定稿摘要',
-        '1. **美学定位**：高对比像素风',
-        '2. **链接引用**：[01-故事与世界观.md](file:///D:/game/docs/01.md)',
-        '',
-        '<<<[BLUEPRINT_PUBLISH_ARTIFACT]>>>',
-        '{"name":"art","path":"docs/02.md"}',
-        '<<<[END_BLUEPRINT_PUBLISH_ARTIFACT]>>>',
-    ].join('\n');
+test('N14 回执最小化：buildTurnEventDigest 只列结构化关键事件，空事件不回执', () => {
+    const lines = buildTurnEventDigest({
+        publishedArtifacts: [{ name: '美术风格契约', version: 2, path: 'art/style.json', status: 'draft' }],
+        createdInboxItems: [{ title: '灯光色调选型', id: 'inbox_1' }],
+        createdProposals: [{ title: '扩展方案', items: [{}, {}] }],
+    });
+    assert.equal(lines.length, 3);
+    assert.match(lines[0], /已登记制品：美术风格契约 v2（art\/style\.json，draft）/);
+    assert.match(lines[1], /收件箱待办：灯光色调选型（inbox_1）/);
+    assert.match(lines[2], /分工方案：扩展方案（2 个建议节点，待确认）/);
+    assert.deepEqual(buildTurnEventDigest({}), []);
+});
 
-    const preview = formatReceiptPreview(raw, 500);
-    assert.match(preview, /^### 核心定稿摘要\n1\. \*\*美学定位\*\*/);
-    assert.match(preview, /\n2\. \*\*链接引用\*\*/);
-    assert.doesNotMatch(preview, /BLUEPRINT_PUBLISH_ARTIFACT/);
+test('N14 结项回执只回关键结果（摘要截断 + 定稿制品），收件箱状态编辑通过同样补发', async () => {
+    const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vcp-bp-n14-done-'));
+    try {
+        const { wsPath, state, node } = await createSampleWork(baseDir, { autoWake: false });
+        await fs.mkdir(path.join(wsPath, 'art'), { recursive: true });
+        await fs.writeFile(path.join(wsPath, 'art', 'style.json'), '{"ok":true}', 'utf8');
 
-    const withFence = [
-        '```json',
-        '{"a": 1, "line": "alpha"}',
-        '{"b": 2, "line": "beta"}',
-        '{"c": 3, "line": "gamma"}',
-        '```',
-    ].join('\n');
-    const truncated = formatReceiptPreview(withFence, 50);
-    const fences = truncated.match(/```/g) || [];
-    assert.equal(fences.length % 2, 0);
-    assert.match(truncated, /\n\n…$/);
+        const submitted = [];
+        const runner = createNodeRunner({
+            getTopicAdmission: () => ({
+                submit: async (req) => { submitted.push(req); return { success: true }; },
+            }),
+            interruptTopic: async () => ({ success: true }),
+        });
+        runner.syncWork(state);
+
+        await projectStore.upsertArtifact({
+            workspacePath: wsPath,
+            workId: state.id,
+            ownerNodeId: node.id,
+            kind: 'spec',
+            name: '美术风格契约',
+            path: 'art/style.json',
+            summary: '关键结果',
+        });
+
+        const longSummary = `结论：${'关键结论'.repeat(120)}`;
+        await runner.completeNode({ workspacePath: wsPath, workId: state.id, nodeId: node.id, summary: longSummary });
+
+        const doneMsg = submitted.find((s) => s.scope.topicId === state.controlTopic.topicId && /节点已完成/.test(s.message.content));
+        assert.ok(doneMsg, '结项回执应写入控制话题');
+        assert.match(doneMsg.message.content, /结项回执：\n结论：/);
+        assert.match(doneMsg.message.content, /定稿制品：\n- \[approved\] 美术风格契约（`art\/style\.json`）/);
+        assert.ok(doneMsg.message.content.length < 600, '结项摘要应截断（COMPLETION_SUMMARY_MAX=400）');
+
+        // 收件箱状态编辑路径（N7）：completion_review 置 approved 同样补发结项回执
+        const reviewItem = await projectStore.createInboxItem({
+            workspacePath: wsPath,
+            workId: state.id,
+            kind: 'completion_review',
+            nodeId: node.id,
+            title: '验收完成：讨论玩法',
+            prompt: '关键结果已交付',
+            options: ['通过并标记完成', '打回继续修改'],
+        });
+        await projectStore.updateNodeState({
+            workspacePath: wsPath,
+            workId: state.id,
+            nodeId: node.id,
+            patch: { status: 'waiting' },
+        });
+        const before = submitted.length;
+        const upd = await runner.updateInboxItemStatus({
+            workspacePath: wsPath,
+            workId: state.id,
+            inboxId: reviewItem.item.id,
+            status: 'approved',
+        });
+        assert.equal(upd.node.status, 'done');
+        const statusDoneMsg = submitted.slice(before).find((s) => /节点已完成/.test(s.message?.content || ''));
+        assert.ok(statusDoneMsg, '状态编辑通过路径也应补发结项回执');
+        assert.match(statusDoneMsg.message.content, /关键结果已交付/);
+    } finally {
+        await fs.rm(baseDir, { recursive: true, force: true });
+    }
 });
 
 test('S2.3 nodeRunner 自动区分文档节点与编码节点，派发前准备 worktree + V 工程并支持合并与清理', async () => {

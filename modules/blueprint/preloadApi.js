@@ -38,6 +38,8 @@ module.exports = {
         blueprintUpdateSettings: invoke('blueprint:work-settings', 'payload').roles('utility'),
         // 蓝图窗口用（S3.3）：节点级单路 Flowlock 开关（agentId 级单例，外部 CLI 节点禁止）。
         blueprintSetNodeFlowlock: invoke('blueprint:node-flowlock', 'payload').roles('utility'),
+        // 蓝图窗口用（N13）：查询主窗口 Flowlock 运行态（占用/等待回显）。
+        blueprintFlowlockStatus: invoke('blueprint:flowlock-status', 'payload').roles('utility'),
         // 蓝图窗口用（S1.3）：工作级制品登记表、节点输入制品绑定与工作区安全选文件
         blueprintArtifactPublish: invoke('blueprint:artifact-publish', 'payload').roles('utility'),
         blueprintArtifactBindInputs: invoke('blueprint:artifact-bind-inputs', 'payload').roles('utility'),

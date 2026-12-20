@@ -36,7 +36,8 @@ const {
 const BLUEPRINT_CONTROLLER_BRIDGE_SYMBOL = Symbol.for('vcpchat.blueprint.controllerBridge');
 const DEFAULT_INVITE_PROMPT = '[系统提示:] 请按蓝图工作上下文推进本节点当前任务。';
 const RECEIPT_PREVIEW_MAX = 600;
-const RICH_RECEIPT_PREVIEW_MAX = 1200;
+// N14 回执最小化：结项回执只带关键结论摘要，超长截断（不回执过程正文）
+const COMPLETION_SUMMARY_MAX = 400;
 const PERSIST_POLL_DELAYS_MS = [25, 40, 60, 80, 120, 160, 200, 250, 300, 350, 400, 500];
 const EXTERNAL_AGY_AVATAR_URL = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
@@ -284,26 +285,19 @@ function stripBlueprintProtocolBlocks(text) {
         .replace(/<<<\[BLUEPRINT_REPLY_NOTE:[^\]]*\]>>>[\s\S]*?<<<\[END_BLUEPRINT_REPLY_NOTE\]>>>/g, '');
 }
 
-/** 保留 Markdown 换行、标题与列表结构生成回执正文，避免所有段落被压成一行。 */
-function formatReceiptPreview(text, maxLen = RICH_RECEIPT_PREVIEW_MAX) {
-    const cleaned = stripBlueprintProtocolBlocks(stripToolProtocolNoise(text))
-        .replace(/\r\n?/g, '\n')
-        .replace(/[ \t]+$/gm, '')
-        .replace(/\n{3,}/g, '\n\n')
-        .trim();
-    if (!cleaned) return '（本轮已执行工具，无正文输出）';
-    if (cleaned.length <= maxLen) return cleaned;
-    const minBreak = Math.floor(maxLen * 0.6);
-    let slice = cleaned.slice(0, maxLen);
-    const lastNewline = slice.lastIndexOf('\n');
-    const lastSpace = slice.lastIndexOf(' ');
-    const cutAt = lastNewline >= minBreak ? lastNewline : (lastSpace >= minBreak ? lastSpace : maxLen);
-    slice = slice.slice(0, cutAt).trimEnd();
-    const fenceCount = (slice.match(/```/g) || []).length;
-    if (fenceCount % 2 === 1) {
-        slice += '\n```';
+/** N14 回执最小化：逐回合回执只列结构化关键事件（制品/收件箱/方案），不复读节点回复正文。 */
+function buildTurnEventDigest({ publishedArtifacts = [], createdInboxItems = [], createdProposals = [] } = {}) {
+    const lines = [];
+    if (publishedArtifacts.length > 0) {
+        lines.push(`已登记制品：${publishedArtifacts.map((a) => `${a.name} v${a.version}（${a.path}，${a.status}）`).join('；')}`);
     }
-    return `${slice}\n\n…`;
+    if (createdInboxItems.length > 0) {
+        lines.push(`收件箱待办：${createdInboxItems.map((i) => `${i.title}（${i.id}）`).join('；')}`);
+    }
+    if (createdProposals.length > 0) {
+        lines.push(`分工方案：${createdProposals.map((p) => `${p.title}（${p.items.length} 个建议节点，待确认）`).join('；')}`);
+    }
+    return lines;
 }
 
 function summarizeText(text, maxLen = RECEIPT_PREVIEW_MAX) {
@@ -2369,71 +2363,62 @@ function createNodeRunner({
             }
         }
 
-        // 幂等将摘要回执写入项目控制话题（N0 自身话题不重复自写；是否唤醒总控由 controlTopic.autoWake 决定）
+        // N14 回执最小化：普通回合的回复正文只留在节点话题与工作台，不再逐回合复读进控制话题。
+        // 仅当本轮产出可追踪的硬事件（制品/收件箱待办/分工方案）才回执一条结构化事件摘要；
+        // 节点间获取信息走 promptInjector 注入 + BlueprintController 只读查询 + 制品/纸条/收件箱通道。
+        // 是否唤醒总控仍由 controlTopic.autoWake 决定。
+        const digestLines = buildTurnEventDigest({ publishedArtifacts, createdInboxItems, createdProposals });
         const isControlSelf = work?.controlTopic?.topicId && work.controlTopic.topicId === scope.topicId;
+        let receiptPosted = false;
         if (!isControlSelf && work?.controlTopic?.agentId && work.controlTopic.topicId
             && admission?.submit && messageId && !postedReceipts.has(receiptKey)) {
             postedReceipts.add(receiptKey);
-            const preview = formatReceiptPreview(rawMessageText);
-            const extraSections = [];
-            if (publishedArtifacts.length > 0) {
-                extraSections.push(`已登记制品：\n${publishedArtifacts.map((a) => `- ${a.name}（v${a.version}，${a.path}，状态：${a.status}）`).join('\n')}`);
-            }
-            if (createdInboxItems.length > 0) {
-                extraSections.push(`已生成收件箱待办：${createdInboxItems.map((i) => `${i.title}（${i.id}）`).join('、')}`);
-            }
-            if (createdProposals.length > 0) {
-                extraSections.push(`已生成分工方案：${createdProposals.map((p) => `${p.title}（${p.items.length} 个建议节点，待确认）`).join('、')}`);
-            }
-            if (repliedNotes.length > 0) {
-                extraSections.push(`已回执纸条：${repliedNotes.map((n) => n.id).join('、')}`);
-            }
-            if (dispatchedNotes.length > 0) {
-                extraSections.push(`已派发纸条：${dispatchedNotes.map((n) => `${n.id}->${n.toNodeId}`).join('、')}`);
-            }
-            const extraText = extraSections.length > 0 ? `\n\n${extraSections.join('\n\n')}` : '';
-            const receiptContent = `[蓝图节点回执] 节点「${entry.nodeName}」（${entry.nodeId}，话题 ${scope.topicId}）已完成本轮回复：\n\n${preview}${extraText}`;
-            const receiptIdentity = await resolveReceiptIdentity(entry);
-            try {
-                await ensureTopicAnchor({
-                    work,
-                    nodeId: 'node_root',
-                    agentId: work.controlTopic.agentId,
-                    topicId: work.controlTopic.topicId,
-                    seedText: work.goal ? `[蓝图立项] 工作「${work.name}」已创建\n工作目标：${work.goal}` : `[蓝图立项] 工作「${work.name}」已创建。`,
-                });
-                await admission.submit({
-                    scope: {
-                        itemType: 'agent',
-                        itemId: work.controlTopic.agentId,
+            if (digestLines.length > 0) {
+                const nodeLabel = `${entry.nodeCode ? `${entry.nodeCode} ` : ''}${entry.nodeName || entry.nodeId}`.trim();
+                const receiptContent = `[蓝图节点回执] 节点「${nodeLabel}」本轮关键事件：\n- ${digestLines.join('\n- ')}`;
+                const receiptIdentity = await resolveReceiptIdentity(entry);
+                try {
+                    await ensureTopicAnchor({
+                        work,
+                        nodeId: 'node_root',
+                        agentId: work.controlTopic.agentId,
                         topicId: work.controlTopic.topicId,
-                    },
-                    message: {
-                        id: `msg_bp_receipt_${crypto.createHash('sha256').update(receiptKey).digest('hex').slice(0, 24)}`,
-                        role: 'assistant',
-                        name: receiptIdentity.name,
-                        agentId: entry.agentId,
-                        ...(receiptIdentity.avatarUrl ? { avatarUrl: receiptIdentity.avatarUrl } : {}),
-                        ...(receiptIdentity.avatarColor ? { avatarColor: receiptIdentity.avatarColor } : {}),
-                        content: receiptContent,
-                        timestamp: Date.now(),
-                        isThinking: false,
-                        finishReason: 'completed',
-                        _metadata: {
-                            createdBy: 'feature:Blueprint',
-                            sourceKind: 'node-receipt',
-                            sourceNodeId: entry.nodeId,
-                            sourceNodeCode: entry.nodeCode || '',
-                            sourceNodeType: entry.nodeType || 'internal',
-                            sourceTopicId: scope.topicId,
+                        seedText: work.goal ? `[蓝图立项] 工作「${work.name}」已创建\n工作目标：${work.goal}` : `[蓝图立项] 工作「${work.name}」已创建。`,
+                    });
+                    await admission.submit({
+                        scope: {
+                            itemType: 'agent',
+                            itemId: work.controlTopic.agentId,
+                            topicId: work.controlTopic.topicId,
                         },
-                    },
-                    requestId: `bp_receipt_${messageId}`,
-                    triggerPolicy: work.controlTopic.autoWake === true ? 'reply' : 'none',
-                    invitePrompt: '[系统提示:] 蓝图子节点已交回本轮回执，请结合工作目标决定是否审阅或推进下游节点。',
-                });
-            } catch (error) {
-                logger.warn?.('[BlueprintRunner] 写入控制话题回执失败:', error?.message || error);
+                        message: {
+                            id: `msg_bp_receipt_${crypto.createHash('sha256').update(receiptKey).digest('hex').slice(0, 24)}`,
+                            role: 'assistant',
+                            name: receiptIdentity.name,
+                            agentId: entry.agentId,
+                            ...(receiptIdentity.avatarUrl ? { avatarUrl: receiptIdentity.avatarUrl } : {}),
+                            ...(receiptIdentity.avatarColor ? { avatarColor: receiptIdentity.avatarColor } : {}),
+                            content: receiptContent,
+                            timestamp: Date.now(),
+                            isThinking: false,
+                            finishReason: 'completed',
+                            _metadata: {
+                                createdBy: 'feature:Blueprint',
+                                sourceKind: 'node-receipt',
+                                sourceNodeId: entry.nodeId,
+                                sourceNodeCode: entry.nodeCode || '',
+                                sourceNodeType: entry.nodeType || 'internal',
+                                sourceTopicId: scope.topicId,
+                            },
+                        },
+                        requestId: `bp_receipt_${messageId}`,
+                        triggerPolicy: work.controlTopic.autoWake === true ? 'reply' : 'none',
+                        invitePrompt: '[系统提示:] 蓝图子节点本轮产生了关键事件（见回执摘要），请结合工作目标决定是否审阅或推进下游节点。',
+                    });
+                    receiptPosted = true;
+                } catch (error) {
+                    logger.warn?.('[BlueprintRunner] 写入控制话题回执失败:', error?.message || error);
+                }
             }
         }
 
@@ -2462,6 +2447,8 @@ function createNodeRunner({
             propagations,
             repliedNotes,
             dispatchedNotes,
+            receiptPosted,
+            receiptDigest: digestLines,
             state: work || null,
         });
 
@@ -2587,6 +2574,13 @@ function createNodeRunner({
         status,
         replyText,
     } = {}) {
+        // N14：收件箱状态编辑（N7）同样可能把 completion_review 置为 approved 触发节点 done，
+        // 与 answerInboxItem 路径统一补发一条结项回执（仅关键结果）。
+        const before = await projectStore.readWorkState(workspacePath, workId).catch(() => null);
+        const beforeItem = before?.inbox?.find((i) => i && i.id === inboxId) || null;
+        const beforeNode = before?.nodes?.find((n) => n && n.id === beforeItem?.nodeId) || null;
+        const willComplete = Boolean(beforeItem && beforeItem.kind === 'completion_review' && status === 'approved'
+            && beforeNode && beforeNode.status !== 'done' && beforeNode.status !== 'running');
         const res = await projectStore.updateInboxItemStatus({
             workspacePath,
             workId,
@@ -2603,6 +2597,9 @@ function createNodeRunner({
             artifact: res.artifact,
             state: res.state,
         });
+        if (willComplete && res.node && res.node.status === 'done') {
+            await postCompletionReceipt(res.state, res.node);
+        }
         return res;
     }
 
@@ -3551,6 +3548,56 @@ function createNodeRunner({
         externalStreamStates.clear();
     }
 
+    /** N14：结项回执只回关键结果——结项结论（超长截断）+ 定稿制品，不复读过程正文。 */
+    async function postCompletionReceipt(work, node) {
+        if (!work || !node) return false;
+        const admission = typeof getTopicAdmission === 'function' ? getTopicAdmission() : null;
+        const isRoot = node.role === 'root' || node.id === 'node_root';
+        if (isRoot || !work?.controlTopic?.agentId || !work?.controlTopic?.topicId || !admission?.submit) return false;
+        const summaryRaw = typeof node.completionSummary === 'string' ? node.completionSummary.trim() : '';
+        const summary = summaryRaw.length > COMPLETION_SUMMARY_MAX
+            ? `${summaryRaw.slice(0, COMPLETION_SUMMARY_MAX).trimEnd()}…`
+            : summaryRaw;
+        const ownedArts = (work.artifacts || []).filter((a) => a && a.ownerNodeId === node.id);
+        const artLines = ownedArts.length > 0
+            ? `\n\n定稿制品：\n${ownedArts.map((a) => `- [${a.status}] ${a.name}（\`${a.path}\`）`).join('\n')}`
+            : '';
+        const summaryLine = summary ? `\n\n结项回执：\n${summary}` : '';
+        const content = `✅ 节点已完成：${node.code || ''} ${node.name}${summaryLine}${artLines}`;
+        try {
+            await admission.submit({
+                scope: {
+                    itemType: 'agent',
+                    itemId: work.controlTopic.agentId,
+                    topicId: work.controlTopic.topicId,
+                },
+                message: {
+                    id: `msg_bp_done_${node.id}_${Date.now()}`,
+                    role: 'assistant',
+                    name: `${node.code || ''} ${node.name}`.trim(),
+                    agentId: node.agentId || work.controlTopic.agentId,
+                    content,
+                    timestamp: Date.now(),
+                    isThinking: false,
+                    finishReason: 'completed',
+                    _metadata: {
+                        createdBy: 'feature:Blueprint',
+                        sourceKind: 'node-completed',
+                        sourceNodeId: node.id,
+                        sourceNodeCode: node.code || '',
+                    },
+                },
+                requestId: `bp_done_${node.id}_${Date.now()}`,
+                triggerPolicy: work.controlTopic.autoWake === true ? 'reply' : 'none',
+                invitePrompt: '[系统提示:] 蓝图子节点已正式完成结项，请结合定稿制品与结项回执推进后续工作。',
+            });
+            return true;
+        } catch (error) {
+            logger.warn?.('[BlueprintRunner] 写入结项回执失败:', error?.message || error);
+            return false;
+        }
+    }
+
     /** 手动或经审批将节点标记为完成（done），升级草案制品并向 N0 总控投递结项回执。 */
     async function completeNode({ workspacePath, workId, nodeId, summary = '' } = {}) {
         const res = await projectStore.completeNode({
@@ -3571,47 +3618,7 @@ function createNodeRunner({
             status: 'done',
             state: work,
         });
-
-        const admission = typeof getTopicAdmission === 'function' ? getTopicAdmission() : null;
-        const isRoot = node.role === 'root' || node.id === 'node_root';
-        if (!isRoot && work?.controlTopic?.agentId && work?.controlTopic?.topicId && admission?.submit) {
-            const ownedArts = (work.artifacts || []).filter((a) => a && a.ownerNodeId === node.id);
-            const artLines = ownedArts.length > 0
-                ? `\n\n定稿制品：\n${ownedArts.map((a) => `- [${a.status}] ${a.name}（\`${a.path}\`）`).join('\n')}`
-                : '';
-            const summaryLine = node.completionSummary ? `\n\n结项回执：\n${node.completionSummary}` : '';
-            const content = `✅ 节点已完成：${node.code || ''} ${node.name}${summaryLine}${artLines}`;
-            try {
-                await admission.submit({
-                    scope: {
-                        itemType: 'agent',
-                        itemId: work.controlTopic.agentId,
-                        topicId: work.controlTopic.topicId,
-                    },
-                    message: {
-                        id: `msg_bp_done_${node.id}_${Date.now()}`,
-                        role: 'assistant',
-                        name: `${node.code || ''} ${node.name}`.trim(),
-                        agentId: node.agentId || work.controlTopic.agentId,
-                        content,
-                        timestamp: Date.now(),
-                        isThinking: false,
-                        finishReason: 'completed',
-                        _metadata: {
-                            createdBy: 'feature:Blueprint',
-                            sourceKind: 'node-completed',
-                            sourceNodeId: node.id,
-                            sourceNodeCode: node.code || '',
-                        },
-                    },
-                    requestId: `bp_done_${node.id}_${Date.now()}`,
-                    triggerPolicy: work.controlTopic.autoWake === true ? 'reply' : 'none',
-                    invitePrompt: '[系统提示:] 蓝图子节点已正式完成结项，请结合定稿制品与结项回执推进后续工作。',
-                });
-            } catch (error) {
-                logger.warn?.('[BlueprintRunner] 写入结项回执失败:', error?.message || error);
-            }
-        }
+        await postCompletionReceipt(work, node);
         return res;
     }
 
@@ -3647,6 +3654,7 @@ function createNodeRunner({
         updateInboxItemStatus,
         notifyStalePropagation,
         recoverWorkState,
+        armNodeFlowlockRequest,
         clearNodeFlowlockRequest,
         queryExternalJob,
         probeExternalCli,
@@ -3671,7 +3679,7 @@ module.exports = {
     BLUEPRINT_CONTROLLER_BRIDGE_SYMBOL,
     buildDefaultTaskMessage,
     summarizeText,
-    formatReceiptPreview,
+    buildTurnEventDigest,
     formatReceiptSpeakerLabel,
     EXTERNAL_AGY_AVATAR_URL,
     EXTERNAL_MCODE_AVATAR_URL,

@@ -46,6 +46,7 @@ const NODE_ACK_STALE = 'blueprint:node-ack-stale';
 const NODE_OPEN_IN_CHAT = 'blueprint:node-open-in-chat';
 const WORK_SETTINGS = 'blueprint:work-settings';
 const NODE_FLOWLOCK = 'blueprint:node-flowlock';
+const FLOWLOCK_STATUS = 'blueprint:flowlock-status';
 const ARTIFACT_PUBLISH = 'blueprint:artifact-publish';
 const ARTIFACT_BIND_INPUTS = 'blueprint:artifact-bind-inputs';
 const ARTIFACT_STATUS = 'blueprint:artifact-status';
@@ -322,7 +323,7 @@ function register(host) {
         getAgentConfigManager,
         preferNativeModelOverride: Boolean(host.hooks?.on),
         onTriggerFlowlock: (agentId, topicId) => triggerMainFlowlock('flowlock-recover', { agentId, topicId }),
-        onStopFlowlock: (agentId) => triggerMainFlowlock('flowlock-stop', { agentId }),
+        onStopFlowlock: (agentId, topicId) => triggerMainFlowlock('flowlock-stop', { agentId, topicId }),
         readSettings: host.readSettings,
         getBackgroundTransport,
         listAgents: async () => {
@@ -1120,7 +1121,9 @@ function register(host) {
         return { success: true, data: state };
     }));
 
-    // S3.3：节点级单路 Flowlock 开关（agentId 级单例；外部 CLI 节点禁止）。关闭时同步清除 pending 请求并停止心流。
+    // S3.3 / N13：节点级单路 Flowlock 开关（agentId 级单例；外部 CLI 节点禁止）。
+    // 关闭：清除 pending 请求并停止该 Agent 心流；开启：运行中节点立即挂接请求；
+    // takeover 接管：先释放旧节点配置，再停止旧节点的心流会话，让本节点可被认领。
     handleChannel(NODE_FLOWLOCK, guardBlueprint(async (payload = {}) => {
         const workspacePath = payload.workspacePath || activeWorkRef?.workspacePath;
         const workId = payload.workId || activeWorkRef?.workId;
@@ -1140,12 +1143,39 @@ function register(host) {
             heartbeatSeconds: payload.heartbeatSeconds,
             prompt: payload.prompt,
             appDataRoot: host.appDataRoot,
+            takeover: Boolean(payload.takeover),
         });
         nodeRunner.syncWork(res.state);
+        if (res.takeoverFrom) {
+            await nodeRunner.clearNodeFlowlockRequest({
+                agentId: res.takeoverFrom.agentId,
+                topicId: res.takeoverFrom.topicId,
+            }).catch(() => {});
+        }
         if (prevNode?.flowlock?.enabled === true && res.node?.flowlock?.enabled !== true) {
             await nodeRunner.clearNodeFlowlockRequest(res.node).catch(() => {});
         }
-        return { success: true, data: res.state, node: res.node };
+        if (res.node?.flowlock?.enabled === true && res.node.status === 'running') {
+            const initialMessageId = nodeRunner.getActiveMessageId(res.node.topicId) || '';
+            await nodeRunner.armNodeFlowlockRequest(res.node, initialMessageId).catch(() => {});
+        }
+        return { success: true, data: res.state, node: res.node, takeoverFrom: res.takeoverFrom || null };
+    }));
+
+    // N13：查询主窗口 Flowlock 运行态（该 Agent 是否已锁、锁在哪个话题），供节点锁按钮回显占用/等待。
+    handleChannel(FLOWLOCK_STATUS, guardBlueprint(async (payload = {}) => {
+        const agentId = typeof payload.agentId === 'string' ? payload.agentId.trim() : '';
+        if (!agentId) {
+            return { success: false, message: '缺少 agentId。' };
+        }
+        if (!mainBridge) {
+            return { success: true, data: { agentId, locked: false, topicId: null, unavailable: true } };
+        }
+        const data = await mainBridge.call('flowlock-status', { agentId }).catch((error) => {
+            console.warn('[Blueprint] Flowlock 状态查询失败:', error?.message || error);
+            return null;
+        });
+        return { success: true, data: data || { agentId, locked: false, topicId: null, unavailable: true } };
     }));
 
     handleChannel(ARTIFACT_PUBLISH, guardBlueprint(async (payload = {}) => {
@@ -1922,6 +1952,7 @@ module.exports = {
     NODE_DESCRIPTION,
     WORK_SETTINGS,
     NODE_FLOWLOCK,
+    FLOWLOCK_STATUS,
     ARTIFACT_PUBLISH,
     ARTIFACT_BIND_INPUTS,
     ARTIFACT_STATUS,
