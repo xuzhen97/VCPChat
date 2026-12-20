@@ -282,6 +282,86 @@ box(c,-5,4,10,3,1.5,'#518b81');circle(c,0,-6,2.5,'#55b8ac');
 c.restore();
 line(c,[[58,40],[58,30],[70,30]],'#96daca',3);
 circle(c,76,28,3,'#edbbdd');
+}else if(type==='blueprint'){
+// Architect blueprint sheet: ceramic drafting plane with grid, hierarchy node tree, and pulsating bus lines.
+// Fully squared and centered layout - zero skew or rotation for pristine alignment.
+const floatY = b * 2;
+c.save();
+c.translate(0, -floatY);
+
+// Outer blueprint drafting plate (centered at x=64, y=64)
+box(c, 20, 25, 88, 78, 14, gradient(c, 20, 25, 108, 103, ['#8ec5ff', '#3b74c4', '#20478a']));
+c.shadowBlur = 0; c.shadowOffsetY = 0;
+
+// Inner blueprint drafting surface
+box(c, 24, 29, 80, 70, 10, gradient(c, 24, 29, 104, 99, ['#1a396d', '#112449']));
+
+// Grid matrix & corner drafting marks
+c.save();
+c.beginPath(); c.roundRect(24, 29, 80, 70, 10); c.clip();
+c.strokeStyle = '#3d6db82d'; c.lineWidth = 1;
+// Symmetrical vertical grid lines centered at x=64
+for (let gx = 64 - 36; gx <= 64 + 36; gx += 12) {
+    c.beginPath(); c.moveTo(gx, 29); c.lineTo(gx, 99); c.stroke();
+}
+// Horizontal grid lines centered at y=64
+for (let gy = 64 - 24; gy <= 64 + 24; gy += 12) {
+    c.beginPath(); c.moveTo(24, gy); c.lineTo(104, gy); c.stroke();
+}
+
+// Drafting corner crop marks
+line(c, [[30, 40], [30, 35], [35, 35]], '#6da8f566', 1.5);
+line(c, [[98, 40], [98, 35], [93, 35]], '#6da8f566', 1.5);
+line(c, [[30, 88], [30, 93], [35, 93]], '#6da8f566', 1.5);
+line(c, [[98, 88], [98, 93], [93, 93]], '#6da8f566', 1.5);
+
+// Hierarchical bus wiring (strictly orthogonal & symmetrical)
+const rootX = 64, rootY = 53;
+const busY = 64;
+const leftX = 44, rightX = 84, childY = 74;
+
+// Base bus connection lines
+line(c, [[rootX, rootY], [rootX, busY], [leftX, busY], [leftX, childY]], '#4f8ee5', 2.5);
+line(c, [[rootX, busY], [rightX, busY], [rightX, childY]], '#4f8ee5', 2.5);
+
+// Animated data pulse on bus lines
+c.save();
+c.strokeStyle = '#dcf2ff'; c.lineWidth = 1.5;
+c.setLineDash([4, 7]); c.lineDashOffset = -t * 16;
+line(c, [[rootX, rootY], [rootX, busY], [leftX, busY], [leftX, childY]], '#dcf2ff', 1.5);
+line(c, [[rootX, busY], [rightX, busY], [rightX, childY]], '#dcf2ff', 1.5);
+c.restore();
+
+// Bus distribution hub node
+circle(c, rootX, busY, 2.5, '#7cb6ff');
+circle(c, rootX, busY, 1.2, '#ffffff');
+
+// Root node (Executive / Coordinator, centered at x=64, y=36..52)
+box(c, 46, 36, 36, 17, 5, gradient(c, 46, 36, 82, 53, ['#ffffff', '#cfe2ff']));
+box(c, 48, 38, 32, 13, 3.5, gradient(c, 48, 38, 80, 51, ['#437fde', '#235bb0']));
+box(c, 54, 42, 20, 2.5, 1.2, '#ffffff');
+box(c, 57, 47, 14, 2, 1, '#a6caff');
+// Root port pin
+circle(c, rootX, rootY, 3, '#74b6ff'); circle(c, rootX, rootY, 1.4, '#ffffff');
+
+// Left child node (Sub-agent, centered at x=44, y=74..90)
+box(c, 31, 74, 26, 16, 4.5, gradient(c, 31, 74, 57, 90, ['#eaf3ff', '#c2dbff']));
+box(c, 33, 76, 22, 12, 3, '#1e447b');
+box(c, 37, 80, 14, 2, 1, '#8cb8fb');
+box(c, 37, 84, 9, 2, 1, '#5d98eb');
+// Left port pin
+circle(c, leftX, childY, 2.5, '#6bb6ff'); circle(c, leftX, childY, 1.2, '#ffffff');
+
+// Right child node (Specialist, centered at x=84, y=74..90)
+box(c, 71, 74, 26, 16, 4.5, gradient(c, 71, 74, 97, 90, ['#eaf3ff', '#c2dbff']));
+box(c, 73, 76, 22, 12, 3, '#1e447b');
+box(c, 77, 80, 14, 2, 1, '#8cb8fb');
+box(c, 77, 84, 10, 2, 1, '#5d98eb');
+// Right port pin
+circle(c, rightX, childY, 2.5, '#6bb6ff'); circle(c, rightX, childY, 1.2, '#ffffff');
+
+c.restore(); // clip
+c.restore(); // float transform
 }else if(type==='plugin'||type==='widgets'){
 const colors=type==='plugin'?['#b5a0f3','#89d9db','#eeb4d2','#f0d099']:['#99c8fa','#cab2f1','#9fe0c3','#ffd2ab'];
 for(let i=0;i<4;i++){const x=29+(i%2)*38,y=28+Math.floor(i/2)*39+(i===3?b*2:0);box(c,x,y,33,33,9,gradient(c,x,y,x+33,y+33,[colors[i],'#817caf']));c.shadowBlur=0;if(type==='plugin'){circle(c,x+16,y,5,colors[i]);circle(c,x+33,y+16,5,colors[i])}else{box(c,x+8,y+9,17,3,1,'#ffffffa0');box(c,x+8,y+16,11,3,1,'#ffffff70')}}

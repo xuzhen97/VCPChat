@@ -157,3 +157,16 @@ test('game app mounts its shared Canvas artwork', () => {
     assert.equal(f.frames.size, 0);
     f.dom.window.close();
 });
+
+test('blueprint app mounts its shared Canvas artwork and paints hierarchy node tree', () => {
+    const f = fixture();
+    assert.equal(LAUNCHPAD_ICON_ACCENTS.blueprint, '#66a6ff');
+    assert.equal(f.icons.attach(f.button, f.host, 'blueprint'), true);
+    assert.equal(f.host.firstChild.tagName, 'CANVAS');
+    assert.equal(f.host.classList.contains('next-ui-app-icon-living'), true);
+    f.icons.setActive(true);
+    f.step();
+    f.icons.dispose();
+    assert.equal(f.frames.size, 0);
+    f.dom.window.close();
+});

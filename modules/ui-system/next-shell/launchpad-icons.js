@@ -13,7 +13,8 @@
         database: '#acdce9', task: '#a2dbb7', plugin: '#b5a0f3', forge: '#ff9f73',
         'warped-field-atlas': '#89d8ce', 'topic-library': '#a9baff', scholar: '#85cbd1', mijia: '#82d9c1',
         news: '#90bce6',
-        terminal: '#a8eb83', desktop: '#929dff', widgets: '#cab2f1', game: '#96e4c5'
+        terminal: '#a8eb83', desktop: '#929dff', widgets: '#cab2f1', game: '#96e4c5',
+        blueprint: '#66a6ff'
     });
 
     class LaunchpadIcons {
