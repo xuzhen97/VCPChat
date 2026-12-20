@@ -25,3 +25,52 @@ body[data-embed-mode="blueprint"] .next-ui-main-panel > .main-content {
     margin: 0 !important;
     border-radius: 0 !important;
 }
+
+/* 蓝图嵌入态视觉融合作业：屏蔽整页壁纸层，避免与蓝图图纸配色割裂 */
+body[data-embed-mode="blueprint"]::before,
+body[data-embed-mode="blueprint"]::after,
+body[data-embed-mode="blueprint"] .wallpaper-backdrop,
+body[data-embed-mode="blueprint"] .chat-wallpaper-layer {
+    display: none !important;
+    background-image: none !important;
+}
+
+body[data-embed-mode="blueprint"][data-bp-embed-theme="dark"] {
+    background: #141923 !important;
+    color-scheme: dark;
+}
+
+body[data-embed-mode="blueprint"][data-bp-embed-theme="light"] {
+    background: #f5f7fb !important;
+    color-scheme: light;
+}
+
+/* 节点覆盖模型时隐藏原生 Agent 模型下拉框，改由节点覆写徽章清晰展示实际生效模型 */
+body[data-embed-mode="blueprint"][data-bp-model-override="1"] .vcp-model-select {
+    display: none !important;
+}
+
+body[data-embed-mode="blueprint"] .bp-embed-model-badge {
+    display: inline-flex;
+    align-items: center;
+    margin-left: auto;
+    margin-right: 4px;
+    padding: 3px 8px;
+    border-radius: 8px;
+    font-size: 12px;
+    line-height: 18px;
+    font-weight: 500;
+    color: var(--vcp-ui-text-1, #cfe0ff);
+    background: rgba(102, 166, 255, 0.14);
+    border: 1px solid rgba(102, 166, 255, 0.34);
+    white-space: nowrap;
+    max-width: 220px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+body[data-embed-mode="blueprint"][data-bp-embed-theme="light"] .bp-embed-model-badge {
+    color: #1f4f99;
+    background: rgba(59, 116, 196, 0.1);
+    border-color: rgba(59, 116, 196, 0.28);
+}

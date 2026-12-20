@@ -14,10 +14,51 @@ export function install(context = {}) {
     if (isEmbed) {
         if (typeof document !== 'undefined' && document.body) {
             document.body.dataset.embedMode = 'blueprint';
+            if (document.head && !document.getElementById('blueprint-embed-css')) {
+                const link = document.createElement('link');
+                link.id = 'blueprint-embed-css';
+                link.rel = 'stylesheet';
+                link.href = 'modules/blueprint/renderer/blueprint-embed.css';
+                document.head.appendChild(link);
+            }
         }
         if (!window.__blueprintEmbedListenerInstalled && typeof chatAPI?.onBlueprintEmbedSwitchTopic === 'function') {
             window.__blueprintEmbedListenerInstalled = true;
-            chatAPI.onBlueprintEmbedSwitchTopic(async ({ agentId, topicId, refresh = false } = {}) => {
+            const syncEmbedTheme = (theme) => {
+                if (theme !== 'light' && theme !== 'dark') return;
+                if (typeof document === 'undefined' || !document.body) return;
+                document.body.dataset.bpEmbedTheme = theme;
+                document.body.dataset.vcpTheme = theme;
+                document.body.classList.toggle('light-theme', theme === 'light');
+            };
+            const syncEmbedNodeModel = (nodeModel) => {
+                if (typeof document === 'undefined' || !document.body) return;
+                const clean = typeof nodeModel === 'string' ? nodeModel.trim() : '';
+                if (clean) document.body.dataset.bpModelOverride = '1';
+                else delete document.body.dataset.bpModelOverride;
+                const actions = document.querySelector('.chat-input-actions');
+                let badge = document.getElementById('bp-embed-model-badge');
+                if (!clean) {
+                    badge?.remove?.();
+                    return;
+                }
+                if (!actions) return;
+                if (!badge) {
+                    badge = document.createElement('span');
+                    badge.id = 'bp-embed-model-badge';
+                    badge.className = 'bp-embed-model-badge';
+                    const anchor = document.getElementById('mainVoiceInputBtn')
+                        || actions.querySelector(':scope > #optimizeInputBtn')
+                        || document.getElementById('sendMessageBtn');
+                    if (anchor && anchor.parentNode === actions) actions.insertBefore(badge, anchor);
+                    else actions.appendChild(badge);
+                }
+                badge.textContent = `节点模型: ${clean}`;
+                badge.title = `当前节点已覆写模型为 ${clean}（在蓝图左侧「节点信息」中可修改或恢复跟随默认）`;
+            };
+            chatAPI.onBlueprintEmbedSwitchTopic(async ({ agentId, topicId, refresh = false, nodeModel, theme } = {}) => {
+                if (theme) syncEmbedTheme(theme);
+                if (nodeModel !== undefined) syncEmbedNodeModel(nodeModel);
                 if (!agentId || !topicId) return;
                 try {
                     if (refs?.currentSelectedItem?.get?.()?.id !== agentId) {
@@ -30,18 +71,31 @@ export function install(context = {}) {
                     } else if (refresh) {
                         await chatManager?.syncHistoryFromFile?.(agentId, 'agent', topicId);
                     }
+                    if (nodeModel !== undefined) syncEmbedNodeModel(nodeModel);
                 } catch (error) {
                     console.warn('[BlueprintEmbed] switch topic failed:', error?.message || error);
                 }
             });
             if (typeof chatAPI?.onBlueprintEmbedStreamEvent === 'function' && messageRenderer) {
                 const mirroredIds = new Set();
+                const streamQueues = new Map();
+                const sweepTimers = new Map();
+                const clearSweepTimer = (messageId) => {
+                    const timer = sweepTimers.get(messageId);
+                    if (timer) {
+                        clearTimeout(timer);
+                        sweepTimers.delete(messageId);
+                    }
+                };
                 /** terminal 未能收尾时（流中刷新竞态 / 初始化状态丢失），活跃流状态残留会把气泡
                  * 永久锁在流式态（syncHistoryFromFile 的活跃流保护反而固化它）。
                  * 延迟验证仍处流式/思考态则主动 discard；终稿落盘的刷新会恢复完整消息。 */
                 const sweepZombieStreamBubble = (messageId) => {
                     if (!messageId || typeof document === 'undefined') return;
-                    setTimeout(() => {
+                    clearSweepTimer(messageId);
+                    const timer = setTimeout(() => {
+                        sweepTimers.delete(messageId);
+                        if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return;
                         const bubble = document.querySelector(`.message-item[data-message-id="${messageId}"]`);
                         if (!bubble) return;
                         if (!bubble.classList.contains('streaming') && !bubble.classList.contains('thinking')) return;
@@ -49,6 +103,8 @@ export function install(context = {}) {
                         // discard 只清运行态不移除 DOM：主动摘除僵尸气泡，终稿落盘刷新会恢复完整消息
                         try { bubble.remove(); } catch { /* ignore */ }
                     }, 1500);
+                    timer?.unref?.();
+                    sweepTimers.set(messageId, timer);
                 };
                 const handleMirroredStream = async (payload = {}) => {
                     const messageId = String(payload?.messageId || '').trim();
@@ -67,6 +123,7 @@ export function install(context = {}) {
                     };
                     if (payload.type === 'start') {
                         if (mirroredIds.has(messageId)) return;
+                        clearSweepTimer(messageId);
                         mirroredIds.add(messageId);
                         const placeholder = {
                             id: messageId,
@@ -104,7 +161,24 @@ export function install(context = {}) {
                         sweepZombieStreamBubble(messageId);
                     }
                 };
-                chatAPI.onBlueprintEmbedStreamEvent((payload) => { void handleMirroredStream(payload); });
+                // 按 messageId 串行化处理，避免 start 的异步渲染未完成时 data/end 抢跑造成竞态
+                const enqueueMirroredStream = (payload = {}) => {
+                    const messageId = String(payload?.messageId || '').trim();
+                    if (!messageId) return;
+                    const prev = streamQueues.get(messageId) || Promise.resolve();
+                    const next = prev
+                        .then(() => handleMirroredStream(payload))
+                        .catch((error) => {
+                            console.warn('[BlueprintEmbed] mirrored stream failed:', error?.message || error);
+                        });
+                    const settled = next.finally(() => {
+                        if (streamQueues.get(messageId) === settled) {
+                            streamQueues.delete(messageId);
+                        }
+                    });
+                    streamQueues.set(messageId, settled);
+                };
+                chatAPI.onBlueprintEmbedStreamEvent((payload) => { enqueueMirroredStream(payload); });
             }
             chatAPI.blueprintEmbedReady?.().catch?.(() => {});
         }

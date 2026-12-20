@@ -3662,3 +3662,13 @@ body[data-bp-skin="paper"] .bp-chip-pack {
 .bp-vcp-send-btn.queue-send-mode {
     background: var(--bp-accent);
 }
+
+/* 外部 CLI 节点任务指令框：保持与 VCPChat 风格协调，同时清晰区分本地 CLI 派发 */
+.bp-composer[data-node-kind="external"] .bp-vcp-composer-box {
+    border-left: 3px solid var(--bp-accent);
+}
+
+.bp-composer[data-node-kind="external"] .bp-composer-hint {
+    color: var(--bp-accent);
+    font-weight: 600;
+}

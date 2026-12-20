@@ -1399,3 +1399,140 @@ test('N11 节点左侧状态脊：每种状态渲染独立图标', () => {
     assert.match(css, /\.bp-node-card\[data-status="running"\] \.bp-node-spine-icon\s*\{[\s\S]*?animation:\s*bp-spine-spin/);
     assert.match(css, /@keyframes bp-spine-spin/);
 });
+
+test('蓝图嵌入视图：样式由模块自注入且流式镜像按 messageId 严格串行防竞态', async () => {
+    const mainHtml = fs.readFileSync(path.join(projectRoot, 'main.html'), 'utf8');
+    assert.doesNotMatch(mainHtml, /blueprint-embed\.css/, 'main.html 不应硬编码引用蓝图嵌入样式');
+
+    const dom = new JSDOM('<!doctype html><html><head></head><body></body></html>', {
+        url: 'https://vcpchat.local/main.html?embed=blueprint',
+    });
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    globalThis.window = dom.window;
+    globalThis.document = dom.window.document;
+
+    try {
+        const mod = await import(`../modules/blueprint/renderer/index.js?embed_serial=${Date.now()}`);
+        let streamListener = null;
+        let resolveRender = null;
+        const callOrder = [];
+
+        mod.install({
+            chatAPI: {
+                onBlueprintEmbedSwitchTopic: () => {},
+                onBlueprintEmbedStreamEvent: (fn) => { streamListener = fn; },
+                blueprintEmbedReady: async () => ({ success: true }),
+            },
+            refs: {
+                currentSelectedItem: { get: () => ({ id: 'agent_1', name: 'Nova' }) },
+                currentTopicId: { get: () => 'topic_1' },
+            },
+            messageRenderer: {
+                renderMessage: async () => {
+                    callOrder.push('renderMessage:begin');
+                    await new Promise((r) => { resolveRender = r; });
+                    callOrder.push('renderMessage:end');
+                    return dom.window.document.createElement('div');
+                },
+                startStreamingMessage: async () => { callOrder.push('startStreamingMessage'); },
+                appendStreamChunk: (_id, chunk) => { callOrder.push(`append:${chunk}`); },
+                projectStreamTerminal: async (_id, reason) => { callOrder.push(`terminal:${reason}`); },
+            },
+        });
+
+        assert.equal(dom.window.document.body.dataset.embedMode, 'blueprint');
+        const injectedLink = dom.window.document.getElementById('blueprint-embed-css');
+        assert.ok(injectedLink, '嵌入模式应由蓝图模块动态注入 #blueprint-embed-css');
+        assert.match(injectedLink.getAttribute('href') || '', /blueprint-embed\.css$/);
+        assert.equal(typeof streamListener, 'function');
+
+        const ctx = { agentId: 'agent_1', topicId: 'topic_1' };
+        streamListener({ type: 'start', messageId: 'msg_race_1', context: ctx });
+        streamListener({ type: 'data', messageId: 'msg_race_1', chunk: 'hello ', context: ctx });
+        streamListener({ type: 'data', messageId: 'msg_race_1', chunk: 'world', context: ctx });
+        streamListener({ type: 'end', messageId: 'msg_race_1', finishReason: 'completed', context: ctx });
+
+        await new Promise((r) => setImmediate(r));
+        assert.deepEqual(callOrder, ['renderMessage:begin'], 'start 未完成前 data/end 必须排队等待');
+
+        resolveRender();
+        for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+
+        assert.deepEqual(callOrder, [
+            'renderMessage:begin',
+            'renderMessage:end',
+            'startStreamingMessage',
+            'append:hello ',
+            'append:world',
+            'terminal:completed',
+        ]);
+    } finally {
+        globalThis.window = prevWindow;
+        globalThis.document = prevDocument;
+        dom.window.close();
+    }
+});
+
+test('蓝图嵌入视图体验一致性：深浅主题联动、节点覆盖模型徽章对齐、消除底层双渲染与外部 CLI 标识', async () => {
+    const dom = new JSDOM(
+        '<!doctype html><html><head></head><body><div class="chat-input-actions"><div class="vcp-model-select"></div><button id="sendMessageBtn"></button></div></body></html>',
+        { url: 'https://vcpchat.local/main.html?embed=blueprint' }
+    );
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    globalThis.window = dom.window;
+    globalThis.document = dom.window.document;
+
+    try {
+        const mod = await import(`../modules/blueprint/renderer/index.js?embed_parity=${Date.now()}`);
+        let switchListener = null;
+        mod.install({
+            chatAPI: {
+                onBlueprintEmbedSwitchTopic: (fn) => { switchListener = fn; },
+                blueprintEmbedReady: async () => ({ success: true }),
+            },
+            refs: {
+                currentSelectedItem: { get: () => ({ id: 'agent_1', name: 'Nova' }) },
+                currentTopicId: { get: () => 'topic_1' },
+            },
+            chatManager: {
+                selectItem: async () => {},
+                selectTopic: async () => {},
+                syncHistoryFromFile: async () => {},
+            },
+        });
+
+        assert.equal(typeof switchListener, 'function');
+        await switchListener({ agentId: 'agent_1', topicId: 'topic_1', theme: 'light', nodeModel: 'gemini-4-pro' });
+        assert.equal(dom.window.document.body.dataset.bpEmbedTheme, 'light');
+        assert.equal(dom.window.document.body.dataset.vcpTheme, 'light');
+        assert.equal(dom.window.document.body.classList.contains('light-theme'), true);
+        assert.equal(dom.window.document.body.dataset.bpModelOverride, '1');
+        const badge = dom.window.document.getElementById('bp-embed-model-badge');
+        assert.ok(badge, '节点覆盖模型时应渲染 #bp-embed-model-badge');
+        assert.match(badge.textContent || '', /gemini-4-pro/);
+
+        await switchListener({ agentId: 'agent_1', topicId: 'topic_1', theme: 'dark', nodeModel: '' });
+        assert.equal(dom.window.document.body.dataset.bpEmbedTheme, 'dark');
+        assert.equal(dom.window.document.body.classList.contains('light-theme'), false);
+        assert.equal(dom.window.document.body.dataset.bpModelOverride, undefined);
+        assert.equal(dom.window.document.getElementById('bp-embed-model-badge'), null, '恢复跟随默认后应移除覆盖徽章');
+    } finally {
+        globalThis.window = prevWindow;
+        globalThis.document = prevDocument;
+        dom.window.close();
+    }
+
+    const windowJs = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'window.js'), 'utf8');
+    assert.match(windowJs, /function isUsingEmbeddedChatView\(node\)/);
+    assert.match(windowJs, /function getEffectiveBlueprintTheme\(\)/);
+    assert.match(windowJs, /if \(isUsingEmbeddedChatView\(node\)\) \{/);
+    assert.match(windowJs, /if \(isUsingEmbeddedChatView\(curNode\)\) return;/);
+    assert.match(windowJs, /runForm\.dataset\.nodeKind = isExternal \? 'external' : 'internal'/);
+
+    const embedCss = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'blueprint-embed.css'), 'utf8');
+    assert.match(embedCss, /data-bp-model-override="1"\] \.vcp-model-select/);
+    assert.match(embedCss, /data-bp-embed-theme="dark"/);
+    assert.match(embedCss, /data-bp-embed-theme="light"/);
+});

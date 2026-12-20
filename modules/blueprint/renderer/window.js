@@ -260,7 +260,18 @@ let workspaceFilesCache = { workspacePath: '', files: [], truncated: false, load
 let embedSyncRaf = 0;
 
 function hasOpenModalDialog() {
-    return Boolean(document.querySelector('dialog[open]'));
+    return Boolean(document.querySelector('dialog[open], [data-bp-popover-open="true"], .bp-modal:not([hidden])'));
+}
+
+function isUsingEmbeddedChatView(node) {
+    return typeof api?.blueprintEmbedSync === 'function'
+        && Boolean(node && node.nodeType !== 'external' && node.agentId && node.topicId);
+}
+
+function getEffectiveBlueprintTheme() {
+    const isLight = manualSkin === 'paper'
+        || (!manualSkin && document.body?.classList?.contains('light-theme'));
+    return isLight ? 'light' : 'dark';
 }
 
 function syncEmbeddedChatView() {
@@ -269,7 +280,7 @@ function syncEmbeddedChatView() {
     const chatPane = $('bp-pane-chat');
     const studioView = $('bp-studio-view');
     const node = activeWork?.nodes?.find((n) => n && n.id === selectedNodeId) || null;
-    const isInternal = Boolean(node && node.nodeType !== 'external' && node.agentId && node.topicId);
+    const isInternal = isUsingEmbeddedChatView(node);
     const shouldShow = Boolean(
         isInternal
         && activeWork
@@ -289,6 +300,8 @@ function syncEmbeddedChatView() {
         visible: true,
         agentId: node.agentId,
         topicId: node.topicId,
+        nodeModel: typeof node.model === 'string' ? node.model.trim() : '',
+        theme: getEffectiveBlueprintTheme(),
         bounds: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
     }).catch(() => {});
 }
@@ -392,6 +405,7 @@ function wireTheme() {
         if (!manualSkin) {
             document.body.removeAttribute('data-bp-skin');
         }
+        scheduleEmbedChatSync();
     };
     const off = api?.onThemeUpdated?.((mode) => {
         revision += 1;
@@ -406,6 +420,7 @@ function wireTheme() {
             || (!manualSkin && document.body.classList.contains('light-theme'));
         manualSkin = isCurrentlyLight ? 'night' : 'paper';
         document.body.dataset.bpSkin = manualSkin;
+        scheduleEmbedChatSync();
     });
 
     return () => {
@@ -1945,6 +1960,20 @@ function syncDrawerHeader(node, idx = 0) {
     }
     populateDrawerModelSelect(node);
     updateComposerSendButton(node);
+    const runForm = $('bp-node-run-form');
+    const promptEl = $('bp-node-prompt');
+    const composerHint = $('bp-composer-hint');
+    if (runForm) runForm.dataset.nodeKind = isExternal ? 'external' : 'internal';
+    if (promptEl) {
+        promptEl.placeholder = isExternal
+            ? `输入 ${getExternalAdapterDisplayName(extAdapter)} 本地 CLI 任务指令... (Enter 派发，Shift+Enter 换行)`
+            : '输入消息... (Enter 发送，Shift+Enter 换行；支持 Ctrl+V 粘贴截图或拖拽图片/文件)';
+    }
+    if (composerHint) {
+        composerHint.textContent = isExternal
+            ? `外部 CLI 任务 · ${executorLabel} · 回车派发本地执行`
+            : '支持图片/附件 · 直连 VCPChat';
+    }
     renderDrawerInfo(node);
     renderDrawerArtifacts(node);
     renderDrawerNotes(node);
@@ -3875,6 +3904,12 @@ async function openNodeDrawer({ forceReload = false } = {}) {
     syncDrawerHeader(node, idx);
     scheduleEmbedChatSync();
 
+    // 内部节点走原生 WebContentsView 真身时，不再驱动被遮挡的底层 chatHost 拉取历史与重渲染
+    if (isUsingEmbeddedChatView(node)) {
+        if (scopeChanged && chatHost?.clear) chatHost.clear();
+        return;
+    }
+
     const listEl = $('bp-history-list');
     if (!forceReload && !scopeChanged && listEl?.children?.length > 0 && node.status === 'running') {
         return;
@@ -5151,6 +5186,8 @@ function wireBlueprintEvents() {
             if (!event || !activeWork || event.workId !== activeWork.id) return;
             if (event.type === 'stream-event') {
                 if (event.nodeId === selectedNodeId && !$('bp-drawer').hidden) {
+                    const curNode = activeWork.nodes?.find((n) => n.id === selectedNodeId);
+                    if (isUsingEmbeddedChatView(curNode)) return;
                     const task = chatHost
                         ? chatHost.handleStreamEvent?.(event.payload)
                         : ensureChatHost().then((host) => host?.handleStreamEvent?.(event.payload));
@@ -5164,6 +5201,8 @@ function wireBlueprintEvents() {
             }
             if (event.type === 'history-updated') {
                 if (event.nodeId === selectedNodeId && !$('bp-drawer').hidden) {
+                    const curNode = activeWork.nodes?.find((n) => n.id === selectedNodeId);
+                    if (isUsingEmbeddedChatView(curNode)) return;
                     // 活跃流进行中禁止全量重载：chatHost.clear 会清掉流式投影状态，后续 chunk 补建
                     // 与 terminal 收尾竞态失效（气泡永久卡流式态）。流结束后 turn-persisted 会强制刷新。
                     if (chatHost?.hasActiveStream?.() === true || chatHost?.getComposerMode?.() === 'interrupt') return;
@@ -5320,7 +5359,7 @@ async function bootstrap() {
     const activeRes = await activePromise;
     if (activeRes?.success && activeRes.data) {
         renderActiveWork(activeRes.data);
-    } else {
+    } else if (typeof api?.blueprintEmbedSync !== 'function') {
         const scheduleIdle = globalThis.requestIdleCallback || ((fn) => setTimeout(fn, 180));
         scheduleIdle(() => { void ensureChatHost().catch(() => {}); });
     }

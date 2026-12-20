@@ -17,7 +17,8 @@ async function createTopicMessageAdmissionHost({
         return win && !win.isDestroyed() && !win.webContents.isDestroyed() ? win.webContents : null;
     };
     const isDestroyedWc = (wc) => typeof wc?.isDestroyed === 'function' && wc.isDestroyed();
-    const isAuthorizedSender = (wc) => Boolean(wc && !isDestroyedWc(wc) && (wc === sender() || allowedSenders.has(wc)));
+    const isMainSender = (wc) => Boolean(wc && !isDestroyedWc(wc) && wc === sender());
+    const isAuthorizedClientSender = (wc) => Boolean(wc && !isDestroyedWc(wc) && (wc === sender() || allowedSenders.has(wc)));
     const broadcast = (channel, data) => {
         const main = sender();
         if (main) main.send(channel, data);
@@ -25,11 +26,6 @@ async function createTopicMessageAdmissionHost({
             if (!wc || isDestroyedWc(wc)) { allowedSenders.delete(wc); continue; }
             if (wc !== main) wc.send(channel, data);
         }
-    };
-    const send = (channel, data) => {
-        const target = sender();
-        if (!target) throw new Error('主聊天窗口不可用');
-        broadcast(channel, data);
     };
     const service = new TopicMessageAdmission({
         validate,
@@ -59,7 +55,10 @@ async function createTopicMessageAdmissionHost({
                 }
                 return history;
             }, { requireExisting: true });
-            try { send('topic-admission:committed', { scope, messageId: message.id }); }
+            try {
+                if (!sender()) throw new Error('主聊天窗口不可用');
+                broadcast('topic-admission:committed', { scope, messageId: message.id });
+            }
             catch (error) { logger.warn?.('[Admission] history notification unavailable', error.message); }
         },
         advance: request => {
@@ -90,9 +89,10 @@ async function createTopicMessageAdmissionHost({
         logger,
     });
     await service.initialize();
-    const register = (channel, handler) => {
+    const register = (channel, handler, { allowClientSenders = false } = {}) => {
         ipcMain.handle(channel, async (event, ...args) => {
-            if (!isAuthorizedSender(event.sender)) return { success: false, code: 'FORBIDDEN' };
+            const allowed = allowClientSenders ? isAuthorizedClientSender(event.sender) : isMainSender(event.sender);
+            if (!allowed) return { success: false, code: 'FORBIDDEN' };
             try { return await handler(event, ...args); }
             catch (error) { return { success: false, error: error.message || String(error) }; }
         });
@@ -100,8 +100,8 @@ async function createTopicMessageAdmissionHost({
     };
     register('topic-admission:list', (_event, scope) => ({
         success: true, entries: service.queuePreview(scope),
-    }));
-    register('topic-admission:submit', (_event, request) => service.submit(request));
+    }), { allowClientSenders: true });
+    register('topic-admission:submit', (_event, request) => service.submit(request), { allowClientSenders: true });
     register('topic-admission:persist-assistant', async (_event, scope, message) => {
         if (scope?.itemType !== 'agent' || typeof message?.id !== 'string' || !message.id
             || message.role !== 'assistant' || message.isThinking || message.isPendingStream) {
@@ -127,10 +127,10 @@ async function createTopicMessageAdmissionHost({
         }, { requireExisting: true });
         return { success: true, messageId: terminal.id, history: result.history };
     });
-    register('topic-admission:cancel-pending', (_event, scope) => service.cancelPending(scope));
-    register('topic-admission:withdraw', (_event, scope, entryId) => service.withdraw(scope, entryId));
-    register('topic-admission:resume', (_event, scope) => service.resume(scope));
-    register('topic-admission:reconcile', (_event, scope, entryId) => service.reconcile(scope, entryId));
+    register('topic-admission:cancel-pending', (_event, scope) => service.cancelPending(scope), { allowClientSenders: true });
+    register('topic-admission:withdraw', (_event, scope, entryId) => service.withdraw(scope, entryId), { allowClientSenders: true });
+    register('topic-admission:resume', (_event, scope) => service.resume(scope), { allowClientSenders: true });
+    register('topic-admission:reconcile', (_event, scope, entryId) => service.reconcile(scope, entryId), { allowClientSenders: true });
     register('topic-admission:acquire', (_event, scope, token) => service.acquire(scope, token));
     register('topic-admission:release', (_event, scope, token, outcome) => service.release(scope, token, outcome));
     register('topic-admission:relay', (_event, scope, token, outcome) => service.relay(scope, token, outcome));

@@ -117,6 +117,7 @@ const EMBED_STREAM_EVENT = 'blueprint:embed-stream-event';
 const EVENT_CHANNEL = 'blueprint:event';
 
 const WINDOW_FILE = path.join(__dirname, 'renderer', 'window.html');
+const EMBED_CSS_FILE = path.join(__dirname, 'renderer', 'blueprint-embed.css');
 const WINDOW_URL = pathToFileURL(WINDOW_FILE).href;
 
 const isMainFrameOf = (win, event) => Boolean(win) && !win.isDestroyed()
@@ -501,6 +502,13 @@ function register(host) {
         blueprintWindow.contentView.addChildView(view);
         view.setVisible?.(false);
         view.setBounds({ x: 0, y: 0, width: 0, height: 0 });
+        view.webContents.on('dom-ready', () => {
+            if (view.webContents.isDestroyed()) return;
+            try {
+                const css = fs.readFileSync(EMBED_CSS_FILE, 'utf8');
+                if (css) view.webContents.insertCSS(css).catch(() => {});
+            } catch { /* ignore */ }
+        });
         view.webContents.loadFile(path.join(host.projectRoot, 'main.html'), {
             query: { embed: 'blueprint' },
         }).catch((err) => {
@@ -544,11 +552,20 @@ function register(host) {
         view.setVisible?.(true);
         const agentId = typeof payload?.agentId === 'string' ? payload.agentId.trim() : '';
         const topicId = typeof payload?.topicId === 'string' ? payload.topicId.trim() : '';
+        const nodeModel = typeof payload?.nodeModel === 'string' ? payload.nodeModel.trim() : '';
+        const theme = payload?.theme === 'light' || payload?.theme === 'dark' ? payload.theme : '';
         if (agentId && topicId) {
             const changed = !pendingEmbedScope
                 || pendingEmbedScope.agentId !== agentId
-                || pendingEmbedScope.topicId !== topicId;
-            pendingEmbedScope = { agentId, topicId };
+                || pendingEmbedScope.topicId !== topicId
+                || (pendingEmbedScope.nodeModel || '') !== nodeModel
+                || (theme && (pendingEmbedScope.theme || '') !== theme);
+            pendingEmbedScope = {
+                agentId,
+                topicId,
+                nodeModel,
+                theme: theme || pendingEmbedScope?.theme || '',
+            };
             if (embedChatReady && changed) {
                 view.webContents.send(EMBED_SWITCH_TOPIC, pendingEmbedScope);
             }
@@ -1036,6 +1053,14 @@ function register(host) {
             }).catch(() => {});
         }
         nodeRunner.syncWork(result.state);
+        if (embedChatReady && embedChatView && !embedChatView.webContents.isDestroyed()
+            && pendingEmbedScope
+            && targetNode?.nodeType !== 'external'
+            && targetNode?.agentId === pendingEmbedScope.agentId
+            && targetNode?.topicId === pendingEmbedScope.topicId) {
+            pendingEmbedScope = { ...pendingEmbedScope, nodeModel: model };
+            embedChatView.webContents.send(EMBED_SWITCH_TOPIC, pendingEmbedScope);
+        }
         return { success: true, data: result };
     }));
 
@@ -1053,6 +1078,14 @@ function register(host) {
             appDataRoot: host.appDataRoot,
         });
         nodeRunner.syncWork(result.state);
+        if (embedChatReady && embedChatView && !embedChatView.webContents.isDestroyed()
+            && pendingEmbedScope
+            && targetNode?.nodeType !== 'external'
+            && targetNode?.agentId === pendingEmbedScope.agentId
+            && targetNode?.topicId === pendingEmbedScope.topicId) {
+            pendingEmbedScope = { ...pendingEmbedScope, nodeModel: model };
+            embedChatView.webContents.send(EMBED_SWITCH_TOPIC, pendingEmbedScope);
+        }
         return { success: true, data: result };
     }));
 
@@ -1075,6 +1108,14 @@ function register(host) {
             patch,
         });
         nodeRunner.syncWork(result.state);
+        if (embedChatReady && embedChatView && !embedChatView.webContents.isDestroyed()
+            && pendingEmbedScope
+            && targetNode?.nodeType !== 'external'
+            && targetNode?.agentId === pendingEmbedScope.agentId
+            && targetNode?.topicId === pendingEmbedScope.topicId) {
+            pendingEmbedScope = { ...pendingEmbedScope, nodeModel: model };
+            embedChatView.webContents.send(EMBED_SWITCH_TOPIC, pendingEmbedScope);
+        }
         return { success: true, data: result };
     }));
 
@@ -1101,6 +1142,14 @@ function register(host) {
             patch,
         });
         nodeRunner.syncWork(result.state);
+        if (embedChatReady && embedChatView && !embedChatView.webContents.isDestroyed()
+            && pendingEmbedScope
+            && targetNode?.nodeType !== 'external'
+            && targetNode?.agentId === pendingEmbedScope.agentId
+            && targetNode?.topicId === pendingEmbedScope.topicId) {
+            pendingEmbedScope = { ...pendingEmbedScope, nodeModel: model };
+            embedChatView.webContents.send(EMBED_SWITCH_TOPIC, pendingEmbedScope);
+        }
         return { success: true, data: result };
     }));
 
