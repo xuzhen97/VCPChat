@@ -19,7 +19,10 @@
     "tests/blueprint-worktree-manager.test.mjs",
     "tests/blueprint-pack-store.test.mjs",
     "tests/blueprint-controller.test.mjs",
-    "tests/blueprint-recovery.test.mjs"
+    "tests/blueprint-recovery.test.mjs",
+    "tests/blueprint-framework-selector.test.mjs",
+    "tests/blueprint-snapshot-manager.test.mjs",
+    "tests/blueprint-m4-ecosystem.test.mjs"
   ],
   "defaultEnabled": true
 }

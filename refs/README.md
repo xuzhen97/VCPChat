@@ -8,6 +8,10 @@ VCPChat 参考项目目录，通过 Git Submodule 维护各个只读参考项目
 | --- | --- | --- | --- |
 | `refs/blueprint` | https://github.com/xuzhen97/blueprint.git | `main` | Blueprint（DSH 可视化多智能体插件，AGPL-3.0-only，仅作架构与视觉逻辑参考） |
 
+## 模块理解文档
+
+- [blueprint-core-logic.md](./blueprint-core-logic.md)：VCPChat `modules/blueprint` 核心逻辑、协作原语与设计理解梳理。
+
 ## 常用操作
 
 ### 新增参考项目

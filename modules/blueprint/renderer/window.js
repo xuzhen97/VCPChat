@@ -1413,6 +1413,7 @@ function drawBlueprintWires() {
         cardMap.set(card.dataset.nodeId, card);
     });
 
+    const isHorizontal = (activeWork?.settings?.canvasDirection || 'vertical') === 'horizontal';
     svg.innerHTML = '';
     for (const card of cardMap.values()) {
         const parentId = card.dataset.parentId;
@@ -1422,14 +1423,25 @@ function drawBlueprintWires() {
 
         const pRect = parentCard.getBoundingClientRect();
         const cRect = card.getBoundingClientRect();
-        const startX = (pRect.left - stageRect.left + pRect.width / 2) * inv;
-        const startY = (pRect.bottom - stageRect.top) * inv;
-        const endX = (cRect.left - stageRect.left + cRect.width / 2) * inv;
-        const endY = (cRect.top - stageRect.top) * inv;
-        const midY = Math.round(startY + (endY - startY) * 0.58);
-
         const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-        path.setAttribute('d', `M ${startX} ${startY} V ${midY} H ${endX} V ${endY}`);
+        if (isHorizontal) {
+            const startX = (pRect.right - stageRect.left) * inv;
+            const startY = (pRect.top - stageRect.top + pRect.height / 2) * inv;
+            const endX = (cRect.left - stageRect.left) * inv;
+            const endY = (cRect.top - stageRect.top + cRect.height / 2) * inv;
+            const midX = Math.round(startX + (endX - startX) * 0.55);
+            path.setAttribute('d', `M ${startX} ${startY} H ${midX} V ${endY} H ${endX}`);
+        } else {
+            const startX = (pRect.left - stageRect.left + pRect.width / 2) * inv;
+            const startY = (pRect.bottom - stageRect.top) * inv;
+            const endX = (cRect.left - stageRect.left + cRect.width / 2) * inv;
+            const endY = (cRect.top - stageRect.top) * inv;
+            const midY = Math.round(startY + (endY - startY) * 0.58);
+            path.setAttribute('d', `M ${startX} ${startY} V ${midY} H ${endX} V ${endY}`);
+        }
+        if (card.classList.contains('is-proposal-preview')) {
+            path.classList.add('bp-wire-preview');
+        }
         if (card.classList.contains('is-selected') || parentCard.classList.contains('is-selected')) {
             path.classList.add('is-active');
         }
@@ -1662,13 +1674,46 @@ function buildNodeCard(node) {
     const pendingProps = Array.isArray(activeWork?.proposals)
         ? activeWork.proposals.filter((p) => p && p.sourceNodeId === node.id && p.status === 'pending').length
         : 0;
+    if (node.activeTacticId) {
+        const tacBadge = document.createElement('span');
+        tacBadge.className = 'bp-chip bp-chip-tactic';
+        tacBadge.textContent = `阶段:${node.activeTacticId}`;
+        card.querySelectorAll('.bp-node-identity')[1]?.appendChild(tacBadge);
+    }
     if (pendingProps > 0) {
         const propBadge = document.createElement('span');
         propBadge.className = 'bp-chip bp-chip-proposal';
         propBadge.textContent = `方案 待认${pendingProps}`;
         card.querySelectorAll('.bp-node-identity')[1]?.appendChild(propBadge);
     }
-    card.querySelector('.bp-node-desc').textContent = node.description || (isRoot ? '入口总控节点，点击直接对话统筹目标与分工。' : '点击卡片打开对话栏。');
+    card.querySelector('.bp-node-desc').textContent = node.briefSummary || node.description || (isRoot ? '入口总控节点，点击直接对话统筹目标与分工。' : '点击卡片打开对话栏。');
+    if (node.pinColor) {
+        card.dataset.pin = node.pinColor;
+    }
+    const PIN_CYCLE = ['', 'amber', 'cyan', 'rose', 'emerald'];
+    const pinBtn = document.createElement('button');
+    pinBtn.type = 'button';
+    pinBtn.className = 'bp-card-pin';
+    pinBtn.dataset.pin = node.pinColor || '';
+    pinBtn.title = node.pinColor ? `切换/清除卡片标记色（当前：${node.pinColor}）` : '给卡片添加颜色标记';
+    pinBtn.setAttribute('aria-label', '卡片标记色');
+    pinBtn.addEventListener('click', async (event) => {
+        event.stopPropagation();
+        if (!activeWork || !api?.blueprintNodePin) return;
+        const curIdx = PIN_CYCLE.indexOf(node.pinColor || '');
+        const nextPin = PIN_CYCLE[(curIdx + 1) % PIN_CYCLE.length];
+        const res = await api.blueprintNodePin({
+            workspacePath: activeWork.workspace.path,
+            workId: activeWork.id,
+            nodeId: node.id,
+            pinColor: nextPin,
+        });
+        if (res?.success && res.data) {
+            activeWork = res.data;
+            renderCanvasNodes();
+        }
+    });
+    card.querySelector('.bp-node-head-tools').appendChild(pinBtn);
     const contractAttCount = Array.isArray(node.descriptionAttachments) ? node.descriptionAttachments.length : 0;
     const footMetaEl = card.querySelector('.bp-node-meta-foot');
     if (footMetaEl) {
@@ -1701,6 +1746,49 @@ function buildNodeCard(node) {
         card.querySelector('.bp-node-head-tools').appendChild(delBtn);
     }
 
+    if (!isRoot) {
+        card.draggable = true;
+        card.addEventListener('dragstart', (event) => {
+            event.stopPropagation();
+            card.classList.add('is-dragging');
+            event.dataTransfer?.setData('text/x-blueprint-node-id', node.id);
+            if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
+        });
+        card.addEventListener('dragend', () => {
+            card.classList.remove('is-dragging');
+            document.querySelectorAll('.bp-node-card.is-drop-target').forEach((el) => el.classList.remove('is-drop-target'));
+        });
+    }
+    card.addEventListener('dragover', (event) => {
+        if (!event.dataTransfer?.types?.includes('text/x-blueprint-node-id')) return;
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+        card.classList.add('is-drop-target');
+    });
+    card.addEventListener('dragleave', () => {
+        card.classList.remove('is-drop-target');
+    });
+    card.addEventListener('drop', async (event) => {
+        const draggedId = event.dataTransfer?.getData('text/x-blueprint-node-id');
+        card.classList.remove('is-drop-target');
+        if (!draggedId || draggedId === node.id || !activeWork || !api?.blueprintMoveNode) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const res = await api.blueprintMoveNode({
+            workspacePath: activeWork.workspace.path,
+            workId: activeWork.id,
+            nodeId: draggedId,
+            newParentId: node.id,
+        });
+        if (!res?.success) {
+            setFeedback($('bp-studio-feedback'), res?.message || '挪动节点失败', 'error');
+            return;
+        }
+        activeWork = res.data?.state || res.data;
+        renderCanvasNodes();
+        setFeedback($('bp-studio-feedback'), `已将节点移动到「${node.name}」下方`, 'ok');
+    });
+
     card.addEventListener('click', () => {
         selectedNodeId = node.id;
         drawerCollapsed = false;
@@ -1710,7 +1798,88 @@ function buildNodeCard(node) {
     return card;
 }
 
-function renderTreeBranch(node, childrenMap) {
+function buildProposalPreviewCard(proposal, item, parentId, itemIndex) {
+    const card = document.createElement('article');
+    card.className = 'bp-node-card is-proposal-preview';
+    card.dataset.nodeId = `prop_preview_${proposal.id}_${item.key || itemIndex}`;
+    card.dataset.parentId = parentId;
+    card.dataset.status = 'waiting';
+    card.innerHTML = `
+        <div class="bp-node-spine"></div>
+        <div class="bp-node-body">
+            <header class="bp-node-head">
+                <span class="bp-node-num">PREVIEW · 提案</span>
+                <span class="bp-node-head-tools">
+                    <span class="bp-status-chip" data-status="waiting">待确认</span>
+                </span>
+            </header>
+            <div class="bp-node-identity">
+                <h4 class="bp-node-title"></h4>
+            </div>
+            <p class="bp-node-desc"></p>
+            <footer class="bp-node-foot">
+                <span class="bp-node-meta-foot"></span>
+                <div class="bp-card-btns">
+                    <button type="button" class="bp-card-act bp-prop-apply-btn">确认建节点</button>
+                    <button type="button" class="bp-card-act bp-prop-dismiss-btn">撤回</button>
+                </div>
+            </footer>
+        </div>
+    `;
+    card.querySelector('.bp-node-title').textContent = item.name || '未命名建议节点';
+    card.querySelector('.bp-node-desc').textContent = item.description || '来自上游分工建议，确认后将创建为独立节点（不自动启动）。';
+    card.querySelector('.bp-node-meta-foot').textContent = proposal.title || '分工提案';
+
+    card.querySelector('.bp-prop-apply-btn')?.addEventListener('click', async (event) => {
+        event.stopPropagation();
+        if (!activeWork || !api?.blueprintProposalApply) return;
+        const res = await api.blueprintProposalApply({
+            workspacePath: activeWork.workspace.path,
+            workId: activeWork.id,
+            proposalId: proposal.id,
+        });
+        if (!res?.success) {
+            setFeedback($('bp-studio-feedback'), res?.message || '确认建节点失败', 'error');
+            return;
+        }
+        activeWork = res.data?.state || res.data;
+        renderCanvasNodes();
+        if (activeDrawerTab === 'inbox') renderDrawerInbox();
+        setFeedback($('bp-studio-feedback'), `已按提案创建 ${res.data?.createdNodes?.length || proposal.items?.length || 1} 个节点`, 'ok');
+    });
+
+    card.querySelector('.bp-prop-dismiss-btn')?.addEventListener('click', async (event) => {
+        event.stopPropagation();
+        if (!activeWork || !api?.blueprintProposalDismiss) return;
+        const res = await api.blueprintProposalDismiss({
+            workspacePath: activeWork.workspace.path,
+            workId: activeWork.id,
+            proposalId: proposal.id,
+        });
+        if (!res?.success) {
+            setFeedback($('bp-studio-feedback'), res?.message || '撤回提案失败', 'error');
+            return;
+        }
+        activeWork = res.data?.state || res.data;
+        renderCanvasNodes();
+        if (activeDrawerTab === 'inbox') renderDrawerInbox();
+        setFeedback($('bp-studio-feedback'), '已撤回该分工提案', 'ok');
+    });
+
+    card.addEventListener('click', () => {
+        activeDrawerTab = 'inbox';
+        drawerCollapsed = false;
+        void openNodeDrawer();
+        const propEl = document.querySelector(`.bp-art-item[data-proposal-id="${proposal.id}"]`);
+        if (propEl) {
+            propEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+    });
+
+    return card;
+}
+
+function renderTreeBranch(node, childrenMap, previewMap) {
     const branch = document.createElement('div');
     branch.className = 'bp-tree-branch';
 
@@ -1731,11 +1900,21 @@ function renderTreeBranch(node, childrenMap) {
     branch.appendChild(wrap);
 
     const kids = childrenMap.get(node.id) || [];
-    if (kids.length > 0) {
+    const previews = previewMap?.get(node.id) || [];
+    if (kids.length > 0 || previews.length > 0) {
         const row = document.createElement('div');
         row.className = 'bp-tree-children';
         for (const child of kids) {
-            row.appendChild(renderTreeBranch(child, childrenMap));
+            row.appendChild(renderTreeBranch(child, childrenMap, previewMap));
+        }
+        for (const pv of previews) {
+            const pvBranch = document.createElement('div');
+            pvBranch.className = 'bp-tree-branch is-preview-branch';
+            const pvWrap = document.createElement('div');
+            pvWrap.className = 'bp-node-wrap';
+            pvWrap.appendChild(buildProposalPreviewCard(pv.proposal, pv.item, node.id, pv.index));
+            pvBranch.appendChild(pvWrap);
+            row.appendChild(pvBranch);
         }
         branch.appendChild(row);
     }
@@ -1746,6 +1925,10 @@ function renderCanvasNodes() {
     const treeRoot = $('bp-tree-root');
     if (!treeRoot || !activeWork) return;
     const nodes = Array.isArray(activeWork.nodes) ? activeWork.nodes : [];
+    const direction = activeWork.settings?.canvasDirection === 'horizontal' ? 'horizontal' : 'vertical';
+    treeRoot.dataset.direction = direction;
+    const dirBtn = $('bp-toggle-direction');
+    if (dirBtn) dirBtn.textContent = direction === 'horizontal' ? '横向布局' : '纵向布局';
     updateHealthStrip(nodes);
 
     const childrenMap = new Map();
@@ -1762,9 +1945,26 @@ function renderCanvasNodes() {
         list.sort((a, b) => (a.order || 0) - (b.order || 0));
     }
 
+    // M1：把 pending 分工提案直接投影为画布灰色预览节点
+    const previewMap = new Map();
+    const pendingProposals = (activeWork.proposals || []).filter((p) => p && p.status === 'pending');
+    for (const proposal of pendingProposals) {
+        const fallbackParent = nodes.some((n) => n.id === proposal.sourceNodeId)
+            ? proposal.sourceNodeId
+            : (roots[0]?.id || 'node_root');
+        (proposal.items || []).forEach((item, index) => {
+            const refParent = item.parentRef
+                ? nodes.find((n) => n.id === item.parentRef || n.code === item.parentRef)?.id
+                : null;
+            const targetParent = refParent || fallbackParent;
+            if (!previewMap.has(targetParent)) previewMap.set(targetParent, []);
+            previewMap.get(targetParent).push({ proposal, item, index });
+        });
+    }
+
     treeRoot.innerHTML = '';
     for (const root of roots) {
-        treeRoot.appendChild(renderTreeBranch(root, childrenMap));
+        treeRoot.appendChild(renderTreeBranch(root, childrenMap, previewMap));
     }
     requestAnimationFrame(drawBlueprintWires);
     void refreshFlowlockRuntime();
@@ -2521,6 +2721,7 @@ function buildInboxCardEl(item, nodeNameById, artifactById) {
         </div>
         <div class="bp-art-meta"></div>
         <p class="bp-art-summary"></p>
+        <div class="bp-inbox-audit-bar" hidden></div>
         <div class="bp-inbox-options" hidden></div>
         <div class="bp-inbox-controls" hidden>
             <input type="text" class="bp-inbox-reply-input" placeholder="">
@@ -2545,7 +2746,75 @@ function buildInboxCardEl(item, nodeNameById, artifactById) {
     card.querySelector('.bp-art-meta').textContent = art
         ? `节点：${ownerLabel} · ${art.path}（v${art.version || 1} · ${formatArtifactDigest(art)}）`
         : `节点：${ownerLabel} · ${item.id}`;
-    card.querySelector('.bp-art-summary').textContent = item.prompt || (art?.summary || '');
+    const fullSummaryText = item.prompt || (art?.summary || '');
+    const summaryEl = card.querySelector('.bp-art-summary');
+    summaryEl.textContent = fullSummaryText;
+
+    const auditBar = card.querySelector('.bp-inbox-audit-bar');
+    if (auditBar) {
+        const auditActions = [];
+        if (art?.path) {
+            const previewBtn = document.createElement('button');
+            previewBtn.type = 'button';
+            previewBtn.className = 'bp-cmd-btn bp-mini-link';
+            previewBtn.textContent = '预览完整文件';
+            previewBtn.addEventListener('click', () => void openWorkspaceFilePreview(art.path, art));
+            auditActions.push(previewBtn);
+
+            const revealBtn = document.createElement('button');
+            revealBtn.type = 'button';
+            revealBtn.className = 'bp-cmd-btn bp-mini-link';
+            revealBtn.textContent = '定位文件';
+            revealBtn.addEventListener('click', () => {
+                if (!activeWork?.workspace?.path) return;
+                void api?.blueprintRevealWorkspaceFile?.({
+                    workspacePath: activeWork.workspace.path,
+                    relPath: art.path,
+                });
+            });
+            auditActions.push(revealBtn);
+        }
+        if (isCompletionReview && item.nodeId) {
+            const nodeArtifacts = (activeWork?.artifacts || []).filter((a) => a && a.ownerNodeId === item.nodeId && a.path);
+            for (const nArt of nodeArtifacts.slice(0, 4)) {
+                const artBtn = document.createElement('button');
+                artBtn.type = 'button';
+                artBtn.className = 'bp-cmd-btn bp-mini-link';
+                artBtn.textContent = `预览：${nArt.name || nArt.path}`;
+                artBtn.title = nArt.path;
+                artBtn.addEventListener('click', () => void openWorkspaceFilePreview(nArt.path, nArt));
+                auditActions.push(artBtn);
+            }
+            const chatJumpBtn = document.createElement('button');
+            chatJumpBtn.type = 'button';
+            chatJumpBtn.className = 'bp-cmd-btn bp-mini-link';
+            chatJumpBtn.textContent = '查看节点对话';
+            chatJumpBtn.addEventListener('click', () => {
+                selectedNodeId = item.nodeId;
+                activeDrawerTab = 'chat';
+                drawerCollapsed = false;
+                renderCanvasNodes();
+                void openNodeDrawer();
+            });
+            auditActions.push(chatJumpBtn);
+        }
+        if (fullSummaryText.length > 160) {
+            summaryEl.classList.add('is-collapsible', 'is-collapsed');
+            const toggleSummaryBtn = document.createElement('button');
+            toggleSummaryBtn.type = 'button';
+            toggleSummaryBtn.className = 'bp-cmd-btn bp-mini-link';
+            toggleSummaryBtn.textContent = '展开全文';
+            toggleSummaryBtn.addEventListener('click', () => {
+                const collapsed = summaryEl.classList.toggle('is-collapsed');
+                toggleSummaryBtn.textContent = collapsed ? '展开全文' : '收起全文';
+            });
+            auditActions.push(toggleSummaryBtn);
+        }
+        if (auditActions.length > 0) {
+            auditBar.hidden = false;
+            for (const btn of auditActions) auditBar.appendChild(btn);
+        }
+    }
 
     const statusSelect = card.querySelector('.bp-inbox-status-select');
     const statusSaveBtn = card.querySelector('.bp-inbox-status-save');
@@ -2664,6 +2933,7 @@ function buildInboxCardEl(item, nodeNameById, artifactById) {
 function buildProposalCardEl(prop, nodeNameById) {
     const card = document.createElement('div');
     card.className = 'bp-art-item';
+    card.dataset.proposalId = prop.id;
     const srcLabel = nodeNameById.get(prop.sourceNodeId) || prop.sourceNodeId;
     const statusText = prop.status === 'applied' ? '已建节点' : (prop.status === 'dismissed' ? '已忽略' : '待确认');
 
@@ -3998,12 +4268,15 @@ function renderActiveWork(work) {
     if (concWrap) concWrap.hidden = false;
     if (wakeWrap) wakeWrap.hidden = false;
     if (keepAliveWrap) keepAliveWrap.hidden = false;
+    if ($('bp-auto-inbox-wrap')) $('bp-auto-inbox-wrap').hidden = false;
+    if ($('bp-toggle-direction')) $('bp-toggle-direction').hidden = false;
     crumb.textContent = `${activeWork.workspace?.alias || '工作区'} / ${activeWork.name}`;
 
     $('bp-active-autowake').checked = Boolean(activeWork.controlTopic?.autoWake);
     const maxConc = String(activeWork.settings?.maxConcurrentNodes || 3);
     if ($('bp-max-concurrent')) $('bp-max-concurrent').value = maxConc;
     if ($('bp-keep-external-alive')) $('bp-keep-external-alive').checked = Boolean(activeWork.settings?.keepExternalAliveOnExit);
+    if ($('bp-auto-inbox')) $('bp-auto-inbox').checked = Boolean(activeWork.settings?.autoInboxOnTurnEnd);
 
     // 默认选中 N0 入口总控节点，打开即与总控对话
     if (!selectedNodeId || !activeWork.nodes?.some((n) => n.id === selectedNodeId)) {
@@ -4398,6 +4671,42 @@ function wireActions() {
         }
         activeWork = res.data;
         setFeedback($('bp-studio-feedback'), checked ? '已开启：退出时外部任务继续在后台运行' : '已关闭：退出时将停止外部任务', 'ok');
+    });
+
+    // M1：轮后自动入收件箱开关
+    $('bp-auto-inbox')?.addEventListener('change', async (event) => {
+        if (!activeWork) return;
+        const checked = Boolean(event.target.checked);
+        const res = await api?.blueprintUpdateSettings?.({
+            workspacePath: activeWork.workspace.path,
+            workId: activeWork.id,
+            autoInboxOnTurnEnd: checked,
+        });
+        if (!res?.success) {
+            event.target.checked = !checked;
+            setFeedback($('bp-studio-feedback'), res?.message || '更新自动收件设置失败', 'error');
+            return;
+        }
+        activeWork = res.data;
+        setFeedback($('bp-studio-feedback'), checked ? '已开启：节点自然结束一轮后自动进入收件箱' : '已关闭：仅显式提问/交卷进入收件箱', 'ok');
+    });
+
+    // M1：画布纵向 / 横向树形排布切换
+    $('bp-toggle-direction')?.addEventListener('click', async () => {
+        if (!activeWork) return;
+        const cur = activeWork.settings?.canvasDirection === 'horizontal' ? 'horizontal' : 'vertical';
+        const nextDir = cur === 'horizontal' ? 'vertical' : 'horizontal';
+        const res = await api?.blueprintUpdateSettings?.({
+            workspacePath: activeWork.workspace.path,
+            workId: activeWork.id,
+            canvasDirection: nextDir,
+        });
+        if (!res?.success) {
+            setFeedback($('bp-studio-feedback'), res?.message || '切换画布方向失败', 'error');
+            return;
+        }
+        activeWork = res.data;
+        renderCanvasNodes();
     });
 
     // 添加节点弹窗

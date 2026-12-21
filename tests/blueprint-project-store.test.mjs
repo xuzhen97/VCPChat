@@ -1201,3 +1201,76 @@ test('N9 节点契约附件：createWorkerNode 与 updateNodeState 规范化并�
         await fs.rm(baseDir, { recursive: true, force: true });
     }
 });
+
+test('M1 数据层：extractBriefSummary、setNodePinColor、canvasDirection/autoInboxOnTurnEnd 与 updateNodeProposalItems', async () => {
+    const brief = projectStore.extractBriefSummary('## 进展汇报\n<<<[BLUEPRINT_ASK_USER]>>>\n{"title":"x"}\n<<<[END_BLUEPRINT_ASK_USER]>>>\n已完成接口设计与验证，准备联调？', 80);
+    assert.equal(brief, '进展汇报');
+    const brief2 = projectStore.extractBriefSummary('```js\nconst a = 1;\n```\n- 第一步已完成。', 80);
+    assert.equal(brief2, '第一步已完成。');
+
+    const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bp-m1-store-'));
+    const wsPath = path.join(baseDir, 'ws');
+    const appData = path.join(baseDir, 'appdata');
+    await fs.mkdir(wsPath, { recursive: true });
+    await fs.mkdir(appData, { recursive: true });
+    let seq = 0;
+    const createTopic = async (opts) => ({
+        success: true,
+        scope: { itemType: 'agent', itemId: opts.agentId, topicId: `topic_${++seq}` },
+        topic: { id: `topic_${seq}`, name: opts.topicName },
+    });
+
+    try {
+        const work = await projectStore.createWork({
+            workspace: { id: 'ws_m1', alias: 'M1测试', path: wsPath, enabled: true },
+            name: 'M1测试工作',
+            controllerAgentId: 'agent_ctrl',
+            createTopic,
+            appDataRoot: appData,
+        });
+
+        const settingsUpd = await projectStore.updateWorkSettings({
+            workspacePath: wsPath,
+            workId: work.id,
+            canvasDirection: 'horizontal',
+            autoInboxOnTurnEnd: true,
+            appDataRoot: appData,
+        });
+        assert.equal(settingsUpd.settings.canvasDirection, 'horizontal');
+        assert.equal(settingsUpd.settings.autoInboxOnTurnEnd, true);
+
+        const pinRes = await projectStore.setNodePinColor({
+            workspacePath: wsPath,
+            workId: work.id,
+            nodeId: 'node_root',
+            pinColor: 'cyan',
+            appDataRoot: appData,
+        });
+        assert.equal(pinRes.node.pinColor, 'cyan');
+
+        const propRes = await projectStore.createNodeProposal({
+            workspacePath: wsPath,
+            workId: work.id,
+            sourceNodeId: 'node_root',
+            title: '初版分工',
+            items: [{ key: 'k1', name: '子任务A', description: '旧描述' }],
+            appDataRoot: appData,
+        });
+        const edited = await projectStore.updateNodeProposalItems({
+            workspacePath: wsPath,
+            workId: work.id,
+            proposalId: propRes.proposal.id,
+            title: '修订版分工',
+            items: [
+                { key: 'k1', name: '子任务A-改', description: '新描述' },
+                { key: 'k2', name: '子任务B', description: '新增项' },
+            ],
+            appDataRoot: appData,
+        });
+        assert.equal(edited.proposal.title, '修订版分工');
+        assert.equal(edited.proposal.items.length, 2);
+        assert.equal(edited.proposal.items[0].name, '子任务A-改');
+    } finally {
+        await fs.rm(baseDir, { recursive: true, force: true });
+    }
+});

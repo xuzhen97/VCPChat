@@ -113,6 +113,25 @@ const INBOX_STATUSES = new Set(['pending', 'answered', 'approved', 'rejected']);
 const PROPOSAL_STATUSES = new Set(['pending', 'applied', 'dismissed']);
 const NODE_TYPES = new Set(['internal', 'external']);
 const NODE_STATUSES = new Set(['idle', 'running', 'waiting', 'error', 'done']);
+const NODE_PIN_COLORS = new Set(['', 'amber', 'cyan', 'rose', 'emerald']);
+const CANVAS_DIRECTIONS = new Set(['vertical', 'horizontal']);
+
+/** 从助手原始文本中剥离蓝图协议块与代码块，提取首段 <= maxChars 的卡片一句话摘要（对齐参考版缩略）。 */
+function extractBriefSummary(rawText, maxChars = 80) {
+    if (typeof rawText !== 'string' || !rawText.trim()) return '';
+    let text = rawText
+        .replace(/<<<\[BLUEPRINT_[A-Z_]+\]>>>[\s\S]*?<<<\[END_BLUEPRINT_[A-Z_]+\]>>>/g, '')
+        .replace(/```[\s\S]*?```/g, ' ')
+        .replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, ' ')
+        .replace(/\r/g, '\n');
+    const lines = text.split('\n')
+        .map((line) => line.replace(/^\s{0,3}(?:#{1,6}\s*|[-*+]\s+|\d+\.\s+|>\s*)/, '').trim())
+        .filter((line) => line.length > 0);
+    if (lines.length === 0) return '';
+    const first = lines[0].replace(/\s+/g, ' ').trim();
+    if (first.length <= maxChars) return first;
+    return `${first.slice(0, Math.max(1, maxChars - 1))}…`;
+}
 
 /** 将历史/外部传入的节点状态归一为 5 态（idle/running/waiting/error/done）。 */
 function normalizeNodeStatus(rawStatus, { hasPending = false } = {}) {
@@ -135,17 +154,23 @@ function hasPendingUserAction(work, nodeId) {
         && work.proposals.some((p) => p && p.sourceNodeId === nodeId && p.status === 'pending');
     return hasPendingProposal;
 }
-const EXTERNAL_ADAPTERS = new Set(['agy', 'minimax-code']);
+const EXTERNAL_ADAPTERS = new Set(['agy', 'minimax-code', 'codex', 'claude-code']);
 const EXTERNAL_ADAPTER_ALIASES = Object.freeze({
     agy: 'agy',
     mcode: 'minimax-code',
     'minimax-code': 'minimax-code',
     minimax: 'minimax-code',
+    codex: 'codex',
+    claude: 'claude-code',
+    'claude-code': 'claude-code',
 });
 
 function formatExternalAgentDisplayName(adapter = 'agy') {
     const clean = EXTERNAL_ADAPTER_ALIASES[String(adapter || '').trim().toLowerCase()] || 'agy';
-    return clean === 'minimax-code' ? 'MiniMax Code (外部执行器)' : 'AGY (外部执行器)';
+    if (clean === 'minimax-code') return 'MiniMax Code (外部执行器)';
+    if (clean === 'codex') return 'Codex (外部执行器)';
+    if (clean === 'claude-code') return 'Claude Code (外部执行器)';
+    return 'AGY (外部执行器)';
 }
 
 function normalizeFlowlockConfig(raw) {
@@ -343,10 +368,26 @@ function normalizeWorkState(raw, resolvedWorkspacePath) {
         node.executor = isExternal ? node.external.adapter : 'vcp';
         node.status = typeof node.status === 'string' && node.status.trim() ? node.status.trim() : 'idle';
         node.completionSummary = typeof node.completionSummary === 'string' ? node.completionSummary.trim() : '';
+        node.briefSummary = typeof node.briefSummary === 'string' ? node.briefSummary.trim().slice(0, 120) : '';
+        node.pinColor = NODE_PIN_COLORS.has(node.pinColor) ? node.pinColor : '';
         node.completedAt = Number.isFinite(node.completedAt) ? node.completedAt : null;
         node.isolation = normalizeIsolationConfig(node.isolation);
         node.flowlock = isExternal ? normalizeFlowlockConfig({ enabled: false }) : normalizeFlowlockConfig(node.flowlock);
         node.masterId = typeof node.masterId === 'string' ? node.masterId.trim() : '';
+        node.activeTacticId = typeof node.activeTacticId === 'string' ? node.activeTacticId.trim() : '';
+        node.frameworkOverrides = Array.isArray(node.frameworkOverrides) ? node.frameworkOverrides : [];
+        node.topicVersions = Array.isArray(node.topicVersions) && node.topicVersions.length > 0
+            ? node.topicVersions
+                .filter((v) => v && typeof v === 'object' && typeof v.topicId === 'string' && v.topicId.trim())
+                .map((v, idx) => ({
+                    version: Number.isInteger(v.version) && v.version > 0 ? v.version : idx + 1,
+                    topicId: v.topicId.trim(),
+                    label: typeof v.label === 'string' && v.label.trim() ? v.label.trim() : `v${idx + 1}`,
+                    createdAt: Number.isFinite(v.createdAt) ? v.createdAt : (node.createdAt || now),
+                }))
+            : (node.topicId
+                ? [{ version: 1, topicId: node.topicId, label: 'v1', createdAt: node.createdAt || now }]
+                : []);
         node.skillIds = Array.isArray(node.skillIds)
             ? [...new Set(node.skillIds.filter((s) => typeof s === 'string' && s.trim()).map((s) => s.trim()))]
             : [];
@@ -521,8 +562,18 @@ function normalizeWorkState(raw, resolvedWorkspacePath) {
         settings: {
             maxConcurrentNodes: 3,
             keepExternalAliveOnExit: false,
+            canvasDirection: 'vertical',
+            autoInboxOnTurnEnd: false,
+            selectorModel: '',
+            autoStopMinutes: 0,
             ...(raw.settings && typeof raw.settings === 'object' ? raw.settings : {}),
             keepExternalAliveOnExit: Boolean(raw.settings?.keepExternalAliveOnExit),
+            canvasDirection: CANVAS_DIRECTIONS.has(raw.settings?.canvasDirection) ? raw.settings.canvasDirection : 'vertical',
+            autoInboxOnTurnEnd: Boolean(raw.settings?.autoInboxOnTurnEnd),
+            selectorModel: typeof raw.settings?.selectorModel === 'string' ? raw.settings.selectorModel.trim() : '',
+            autoStopMinutes: Number.isFinite(Number(raw.settings?.autoStopMinutes)) && Number(raw.settings?.autoStopMinutes) > 0
+                ? Number(raw.settings.autoStopMinutes)
+                : 0,
         },
         nodes,
         artifacts,
@@ -1113,6 +1164,7 @@ async function createWorkerNode({
         model: resolvedModel,
         topicId: created.scope.topicId,
         topicTitle: created.topic?.name || topicTitle,
+        topicVersions: [{ version: 1, topicId: created.scope.topicId, label: 'v1', createdAt: now }],
         status: 'idle',
         forgeProjectId: normalizedForgeId,
         worktreePath: null,
@@ -1459,6 +1511,9 @@ async function updateWorkSettings({
     workId,
     maxConcurrentNodes,
     keepExternalAliveOnExit,
+    canvasDirection,
+    autoInboxOnTurnEnd,
+    selectorModel,
     appDataRoot = null,
 } = {}) {
     const current = await readWorkState(workspacePath, workId);
@@ -1473,12 +1528,46 @@ async function updateWorkSettings({
     if (keepExternalAliveOnExit !== undefined) {
         nextSettings.keepExternalAliveOnExit = Boolean(keepExternalAliveOnExit);
     }
+    if (canvasDirection !== undefined) {
+        if (!CANVAS_DIRECTIONS.has(canvasDirection)) {
+            throw new TypeError(`不支持的画布方向: ${canvasDirection}`);
+        }
+        nextSettings.canvasDirection = canvasDirection;
+    }
+    if (autoInboxOnTurnEnd !== undefined) {
+        nextSettings.autoInboxOnTurnEnd = Boolean(autoInboxOnTurnEnd);
+    }
+    if (selectorModel !== undefined) {
+        nextSettings.selectorModel = typeof selectorModel === 'string' ? selectorModel.trim() : '';
+    }
     const saved = await writeWorkState(current.workspace.path, current.id, {
         ...current,
         settings: nextSettings,
     });
     await recordRecentWork(appDataRoot, saved);
     return saved;
+}
+
+/** 设置或清除节点卡片标记色（M1 对齐参考版标记）。 */
+async function setNodePinColor({
+    workspacePath,
+    workId,
+    nodeId,
+    pinColor = '',
+    appDataRoot = null,
+} = {}) {
+    const clean = typeof pinColor === 'string' ? pinColor.trim() : '';
+    if (!NODE_PIN_COLORS.has(clean)) {
+        throw new TypeError(`不支持的标记色: ${pinColor}`);
+    }
+    const res = await updateNodeState({
+        workspacePath,
+        workId,
+        nodeId,
+        patch: { pinColor: clean },
+    });
+    await recordRecentWork(appDataRoot, res.state);
+    return res;
 }
 
 /**
@@ -2375,6 +2464,61 @@ async function createNodeProposal({
     return { state: saved, proposal: saved.proposals.find((p) => p.id === proposal.id) || proposal };
 }
 
+/** 编辑待确认分工方案（M1 画布预览态直接增改删提案节点）。 */
+async function updateNodeProposalItems({
+    workspacePath,
+    workId,
+    proposalId,
+    items,
+    title,
+    summary,
+    appDataRoot = null,
+} = {}) {
+    const current = await readWorkState(workspacePath, workId);
+    const idx = (current.proposals || []).findIndex((p) => p && p.id === proposalId);
+    if (idx < 0) throw new Error(`未找到分工方案: ${proposalId}`);
+    const existing = current.proposals[idx];
+    if (existing.status !== 'pending') {
+        throw new Error(`分工方案「${existing.title}」已不是待确认状态，无法编辑`);
+    }
+    const artifactMap = new Map(current.artifacts.map((a) => [a.id, a]));
+    const sourceNode = current.nodes.find((n) => n && n.id === existing.sourceNodeId);
+    const nextItems = Array.isArray(items)
+        ? items
+            .filter((it) => it && typeof it === 'object' && typeof it.name === 'string' && it.name.trim())
+            .map((it, i) => ({
+                key: typeof it.key === 'string' && it.key.trim() ? it.key.trim() : `item_${i + 1}`,
+                parentRef: typeof it.parentRef === 'string' ? it.parentRef.trim() : '',
+                name: it.name.trim(),
+                description: typeof it.description === 'string' ? it.description.trim() : '',
+                agentId: typeof it.agentId === 'string' && it.agentId.trim() ? it.agentId.trim() : (sourceNode?.agentId || ''),
+                agentName: typeof it.agentName === 'string' ? it.agentName.trim() : '',
+                model: typeof it.model === 'string' ? it.model.trim() : '',
+                inputArtifactIds: Array.isArray(it.inputArtifactIds)
+                    ? [...new Set(it.inputArtifactIds.filter((id) => typeof id === 'string' && artifactMap.has(id.trim())).map((id) => id.trim()))]
+                    : [],
+                createdNodeId: null,
+            }))
+        : existing.items;
+    if (nextItems.length === 0) {
+        throw new TypeError('分工方案至少保留 1 个节点，若不需要请直接撤回方案');
+    }
+    const updatedProposal = {
+        ...existing,
+        title: typeof title === 'string' && title.trim() ? title.trim() : existing.title,
+        summary: typeof summary === 'string' ? summary.trim() : existing.summary,
+        items: nextItems,
+        updatedAt: Date.now(),
+    };
+    const nextProposals = current.proposals.map((p, i) => (i === idx ? updatedProposal : p));
+    const saved = await writeWorkState(current.workspace.path, current.id, {
+        ...current,
+        proposals: nextProposals,
+    });
+    await recordRecentWork(appDataRoot, saved);
+    return { state: saved, proposal: saved.proposals.find((p) => p.id === proposalId) || updatedProposal };
+}
+
 /** 用户确认分工方案：创建选中节点与独立 Topic，按需绑定输入制品，但不自动启动。 */
 async function applyNodeProposal({
     workspacePath,
@@ -2587,6 +2731,108 @@ async function reopenNode({
     return res;
 }
 
+/** 为同一节点槽位创建新会话版本并切换过去（保留历史版本叠，对齐参考版 版本叠）。 */
+async function createNodeVersion({
+    workspacePath,
+    workId,
+    nodeId,
+    label = '',
+    createTopic,
+    appDataRoot = null,
+} = {}) {
+    if (typeof createTopic !== 'function') {
+        throw new TypeError('createNodeVersion 缺少 createTopic 回调');
+    }
+    const current = await readWorkState(workspacePath, workId);
+    const target = current.nodes.find((n) => n && n.id === nodeId);
+    if (!target) throw new Error(`未找到节点: ${nodeId}`);
+
+    const versions = Array.isArray(target.topicVersions) ? target.topicVersions : [];
+    const nextVer = versions.reduce((m, v) => Math.max(m, Number(v.version) || 0), 0) + 1;
+    const verLabel = typeof label === 'string' && label.trim() ? label.trim() : `v${nextVer}`;
+    const topicTitle = `[蓝图:${current.name}] ${target.name} (${verLabel})`;
+    const created = await createTopic({
+        agentId: target.agentId,
+        topicName: topicTitle,
+        initialPrompt: '',
+    });
+    const newTopicId = created?.scope?.topicId || created?.topic?.id;
+    if (!newTopicId) {
+        throw new Error('创建新版本独立话题失败');
+    }
+    const nextVersions = [
+        ...versions,
+        { version: nextVer, topicId: newTopicId, label: verLabel, createdAt: Date.now() },
+    ];
+    const res = await updateNodeState({
+        workspacePath: current.workspace.path,
+        workId: current.id,
+        nodeId: target.id,
+        patch: {
+            topicId: newTopicId,
+            topicTitle,
+            topicVersions: nextVersions,
+            status: 'idle',
+            lastError: null,
+        },
+    });
+    await recordRecentWork(appDataRoot, res.state);
+    return { ...res, version: nextVer, topicId: newTopicId };
+}
+
+/** 切换节点到版本叠中的某个历史会话版本。 */
+async function switchNodeVersion({
+    workspacePath,
+    workId,
+    nodeId,
+    version,
+    appDataRoot = null,
+} = {}) {
+    const current = await readWorkState(workspacePath, workId);
+    const target = current.nodes.find((n) => n && n.id === nodeId);
+    if (!target) throw new Error(`未找到节点: ${nodeId}`);
+    const verNum = Number.parseInt(version, 10);
+    const found = (target.topicVersions || []).find((v) => v && v.version === verNum);
+    if (!found) throw new Error(`未找到节点 ${target.name} 的第 ${version} 版会话`);
+    const res = await updateNodeState({
+        workspacePath: current.workspace.path,
+        workId: current.id,
+        nodeId: target.id,
+        patch: {
+            topicId: found.topicId,
+        },
+    });
+    await recordRecentWork(appDataRoot, res.state);
+    return { ...res, version: found.version, topicId: found.topicId };
+}
+
+/** 构造可供子节点继承的父节点上下文前缀消息（M3 上下文 Fork）。 */
+function buildInheritedContextMessages(sourceNode, sourceHistory = [], maxMessages = 16) {
+    if (!Array.isArray(sourceHistory) || sourceHistory.length === 0) return [];
+    const usable = sourceHistory
+        .filter((m) => m && (m.role === 'user' || m.role === 'assistant'))
+        .slice(-Math.max(2, maxMessages))
+        .map((m) => ({
+            role: m.role,
+            name: m.name || (m.role === 'assistant' ? (sourceNode?.agentName || 'assistant') : 'User'),
+            content: extractMessageText(m.content),
+            timestamp: m.timestamp || Date.now(),
+            id: `fork_${crypto.randomUUID().slice(0, 10)}`,
+            inheritedFromNodeId: sourceNode?.id || '',
+        }))
+        .filter((m) => m.content && m.content.trim().length > 0);
+    if (usable.length === 0) return [];
+    const headerMsg = {
+        role: 'user',
+        name: 'Blueprint',
+        content: `[蓝图上下文继承] 以下为自节点「${sourceNode?.code || ''} ${sourceNode?.name || ''}」继承的只读历史前缀，供参考延续，修改不会影响原节点。`,
+        timestamp: Date.now(),
+        id: `fork_hdr_${crypto.randomUUID().slice(0, 8)}`,
+        inheritedFromNodeId: sourceNode?.id || '',
+    };
+    return [headerMsg, ...usable];
+}
+
 module.exports = {
     SCHEMA_VERSION,
     ARTIFACT_STATUSES,
@@ -2598,10 +2844,17 @@ module.exports = {
     PROPOSAL_STATUSES,
     NODE_TYPES,
     NODE_STATUSES,
+    NODE_PIN_COLORS,
+    CANVAS_DIRECTIONS,
+    extractBriefSummary,
     normalizeNodeStatus,
     hasPendingUserAction,
     completeNode,
     reopenNode,
+    setNodePinColor,
+    createNodeVersion,
+    switchNodeVersion,
+    buildInheritedContextMessages,
     EXTERNAL_ADAPTERS,
     BLUEPRINT_DIR_NAME,
     WORKS_DIR_NAME,
@@ -2648,6 +2901,7 @@ module.exports = {
     updateInboxItemStatus,
     checkNodeApprovalGates,
     createNodeProposal,
+    updateNodeProposalItems,
     applyNodeProposal,
     dismissNodeProposal,
     resolveWorkspaceRelativePath,

@@ -9,6 +9,7 @@ const { pathToFileURL } = require('node:url');
 const { vcpServerEndpoint } = require('../utils/vcpServerRoutes');
 const projectStore = require('./projectStore');
 const packStore = require('./packStore');
+const snapshotManager = require('./snapshotManager');
 const worktreeManager = require('./worktreeManager');
 const { createPromptInjector } = require('./promptInjector');
 const { createNodeRunner, BLUEPRINT_CONTROLLER_BRIDGE_SYMBOL } = require('./nodeRunner');
@@ -60,6 +61,12 @@ const INBOX_RESOLVE = 'blueprint:inbox-resolve';
 const INBOX_STATUS = 'blueprint:inbox-status';
 const PROPOSAL_APPLY = 'blueprint:proposal-apply';
 const PROPOSAL_DISMISS = 'blueprint:proposal-dismiss';
+const PROPOSAL_UPDATE = 'blueprint:proposal-update';
+const NODE_PIN = 'blueprint:node-pin';
+const NODE_VERSION_CREATE = 'blueprint:node-version-create';
+const NODE_VERSION_SWITCH = 'blueprint:node-version-switch';
+const SNAPSHOTS_LIST = 'blueprint:snapshots-list';
+const SNAPSHOT_CAPTURE = 'blueprint:snapshot-capture';
 const EXTERNAL_PROBE = 'blueprint:external-probe';
 const EXTERNAL_MODELS = 'blueprint:external-models';
 const EXTERNAL_JOB_QUERY = 'blueprint:external-job-query';
@@ -364,13 +371,32 @@ function register(host) {
     const offModelConfigHook = host.hooks?.on?.('chat:request-model-config', (modelConfig, context) => (
         promptInjector.handleRequestModelConfig(modelConfig, context)
     ));
+    const deferredEmbedRefreshTopics = new Set();
     const forwardEmbedStream = (payload) => {
         if (!embedChatReady || !embedChatView || embedChatView.webContents.isDestroyed() || !pendingEmbedScope) return;
         const ctx = payload?.context || {};
-        const agentId = ctx.agentId || payload?.agentId || '';
+        const agentId = ctx.agentId || ctx.itemId || payload?.agentId || '';
         const topicId = ctx.topicId || payload?.topicId || '';
         if (agentId !== pendingEmbedScope.agentId || topicId !== pendingEmbedScope.topicId) return;
-        embedChatView.webContents.send(EMBED_STREAM_EVENT, payload);
+        const messageId = payload?.messageId || (typeof nodeRunner.getActiveMessageId === 'function' ? nodeRunner.getActiveMessageId(topicId) : '') || '';
+        embedChatView.webContents.send(EMBED_STREAM_EVENT, {
+            ...payload,
+            messageId,
+            context: {
+                ...ctx,
+                agentId,
+                topicId,
+                itemType: ctx.itemType || 'agent',
+            },
+        });
+    };
+    const flushDeferredEmbedRefresh = (topicId) => {
+        if (!topicId || !deferredEmbedRefreshTopics.has(topicId)) return;
+        deferredEmbedRefreshTopics.delete(topicId);
+        if (embedChatReady && embedChatView && !embedChatView.webContents.isDestroyed() && pendingEmbedScope
+            && pendingEmbedScope.topicId === topicId) {
+            embedChatView.webContents.send(EMBED_SWITCH_TOPIC, { ...pendingEmbedScope, refresh: true });
+        }
     };
     const offStartHook = host.hooks?.on?.('chat:request-start', (messageId, context) => {
         nodeRunner.onRequestStart(messageId, context);
@@ -379,6 +405,12 @@ function register(host) {
     const offStreamHook = host.hooks?.on?.('chat:stream-payload', (payload) => {
         nodeRunner.onStreamPayload(payload);
         forwardEmbedStream(payload);
+        if (payload?.type === 'end' || payload?.type === 'error') {
+            const topicId = payload?.context?.topicId || payload?.topicId || '';
+            if (topicId) {
+                setTimeout(() => flushDeferredEmbedRefresh(topicId), 60);
+            }
+        }
     });
     const offFullResponseHook = host.hooks?.on?.('chat:full-response', (messageId, context, response) => (
         nodeRunner.onFullResponse(messageId, context, response)
@@ -386,13 +418,17 @@ function register(host) {
     const offHistoryWrittenHook = host.hooks?.on?.('chat:history-written', (written) => {
         nodeRunner.onHistoryWritten(written);
         // 流式进行中禁止刷新嵌入视图：syncHistoryFromFile 的增量 DOM 更新会与活跃流投影竞态，
-        // 打断后 terminal 无法收尾（气泡永久卡在流式态）。流结束后终稿落盘会再次触发刷新。
+        // 若此时跳过则登记到 deferredEmbedRefreshTopics，待 end/error 收尾后立刻补刷终稿，避免吞掉终稿刷新。
         const embedStreamBusy = typeof nodeRunner.getActiveMessageId === 'function'
             && Boolean(nodeRunner.getActiveMessageId(written?.topicId));
         if (embedChatReady && embedChatView && !embedChatView.webContents.isDestroyed() && pendingEmbedScope
-            && written?.itemId === pendingEmbedScope.agentId && written?.topicId === pendingEmbedScope.topicId
-            && !embedStreamBusy) {
-            embedChatView.webContents.send(EMBED_SWITCH_TOPIC, { ...pendingEmbedScope, refresh: true });
+            && written?.itemId === pendingEmbedScope.agentId && written?.topicId === pendingEmbedScope.topicId) {
+            if (embedStreamBusy) {
+                deferredEmbedRefreshTopics.add(written.topicId);
+            } else {
+                deferredEmbedRefreshTopics.delete(written.topicId);
+                embedChatView.webContents.send(EMBED_SWITCH_TOPIC, { ...pendingEmbedScope, refresh: true });
+            }
         }
     });
 
@@ -878,6 +914,20 @@ function register(host) {
                 appDataRoot: host.appDataRoot,
             });
         nodeRunner.syncWork(result.state);
+        // M3：若新建内部节点勾选了「继承上下文」，复制源节点已完成历史前缀到新 Topic
+        if (!isExternal && payload.inheritContextFromNodeId && result.node?.topicId) {
+            const historyQueue = typeof host.historyQueue === 'function' ? host.historyQueue() : null;
+            const srcNode = (result.state.nodes || []).find((n) => n && n.id === payload.inheritContextFromNodeId);
+            if (srcNode?.agentId && srcNode?.topicId && historyQueue?.read && historyQueue?.replace) {
+                try {
+                    const srcHist = await historyQueue.read({ itemType: 'agent', itemId: srcNode.agentId, topicId: srcNode.topicId });
+                    const inherited = projectStore.buildInheritedContextMessages(srcNode, srcHist);
+                    if (inherited.length > 0) {
+                        await historyQueue.replace({ itemType: 'agent', itemId: result.node.agentId, topicId: result.node.topicId }, inherited);
+                    }
+                } catch {}
+            }
+        }
         if (worktreeManager.shouldUseCodeIsolation(result.state, result.node).useIsolation) {
             const iso = await nodeRunner.prepareNodeIsolation({
                 workspacePath,
@@ -1029,12 +1079,21 @@ function register(host) {
             return { success: false, message: '请先打开一个蓝图工作。' };
         }
         let worktreesToClean = [];
+        let deletedEmbedActive = false;
         try {
             const beforeState = await projectStore.readWorkState(workspacePath, workId);
             const dropIds = projectStore.collectSubtreeIds(beforeState.nodes || [], payload.nodeId);
-            worktreesToClean = (beforeState.nodes || [])
-                .filter((n) => n && dropIds.has(n.id) && n.worktreePath)
+            const droppedNodes = (beforeState.nodes || []).filter((n) => n && dropIds.has(n.id));
+            worktreesToClean = droppedNodes
+                .filter((n) => n.worktreePath)
                 .map((n) => ({ worktreePath: n.worktreePath, branch: n.isolation?.branch || '' }));
+            if (pendingEmbedScope) {
+                deletedEmbedActive = droppedNodes.some((n) => (
+                    n.nodeType !== 'external'
+                    && n.agentId === pendingEmbedScope.agentId
+                    && n.topicId === pendingEmbedScope.topicId
+                ));
+            }
         } catch {
             worktreesToClean = [];
         }
@@ -1053,13 +1112,14 @@ function register(host) {
             }).catch(() => {});
         }
         nodeRunner.syncWork(result.state);
-        if (embedChatReady && embedChatView && !embedChatView.webContents.isDestroyed()
-            && pendingEmbedScope
-            && targetNode?.nodeType !== 'external'
-            && targetNode?.agentId === pendingEmbedScope.agentId
-            && targetNode?.topicId === pendingEmbedScope.topicId) {
-            pendingEmbedScope = { ...pendingEmbedScope, nodeModel: model };
-            embedChatView.webContents.send(EMBED_SWITCH_TOPIC, pendingEmbedScope);
+        if (deletedEmbedActive) {
+            pendingEmbedScope = null;
+            if (embedChatView && !embedChatView.webContents.isDestroyed()) {
+                try {
+                    embedChatView.setBounds({ x: 0, y: 0, width: 0, height: 0 });
+                    if (typeof embedChatView.setVisible === 'function') embedChatView.setVisible(false);
+                } catch {}
+            }
         }
         return { success: true, data: result };
     }));
@@ -1078,14 +1138,6 @@ function register(host) {
             appDataRoot: host.appDataRoot,
         });
         nodeRunner.syncWork(result.state);
-        if (embedChatReady && embedChatView && !embedChatView.webContents.isDestroyed()
-            && pendingEmbedScope
-            && targetNode?.nodeType !== 'external'
-            && targetNode?.agentId === pendingEmbedScope.agentId
-            && targetNode?.topicId === pendingEmbedScope.topicId) {
-            pendingEmbedScope = { ...pendingEmbedScope, nodeModel: model };
-            embedChatView.webContents.send(EMBED_SWITCH_TOPIC, pendingEmbedScope);
-        }
         return { success: true, data: result };
     }));
 
@@ -1142,14 +1194,6 @@ function register(host) {
             patch,
         });
         nodeRunner.syncWork(result.state);
-        if (embedChatReady && embedChatView && !embedChatView.webContents.isDestroyed()
-            && pendingEmbedScope
-            && targetNode?.nodeType !== 'external'
-            && targetNode?.agentId === pendingEmbedScope.agentId
-            && targetNode?.topicId === pendingEmbedScope.topicId) {
-            pendingEmbedScope = { ...pendingEmbedScope, nodeModel: model };
-            embedChatView.webContents.send(EMBED_SWITCH_TOPIC, pendingEmbedScope);
-        }
         return { success: true, data: result };
     }));
 
@@ -1164,10 +1208,78 @@ function register(host) {
             workId,
             maxConcurrentNodes: payload.maxConcurrentNodes,
             keepExternalAliveOnExit: payload.keepExternalAliveOnExit,
+            canvasDirection: payload.canvasDirection,
+            autoInboxOnTurnEnd: payload.autoInboxOnTurnEnd,
             appDataRoot: host.appDataRoot,
         });
         nodeRunner.syncWork(state);
         return { success: true, data: state };
+    }));
+
+    handleChannel(NODE_PIN, guardBlueprint(async (payload = {}) => {
+        const workspacePath = payload.workspacePath || activeWorkRef?.workspacePath;
+        const workId = payload.workId || activeWorkRef?.workId;
+        if (!workspacePath || !workId || !payload.nodeId) {
+            return { success: false, message: '缺少工作或节点标识。' };
+        }
+        const res = await projectStore.setNodePinColor({
+            workspacePath,
+            workId,
+            nodeId: payload.nodeId,
+            pinColor: payload.pinColor || '',
+            appDataRoot: host.appDataRoot,
+        });
+        nodeRunner.syncWork(res.state);
+        return { success: true, data: res.state, node: res.node };
+    }));
+
+    handleChannel(NODE_VERSION_CREATE, guardBlueprint(async (payload = {}) => {
+        const workspacePath = payload.workspacePath || activeWorkRef?.workspacePath;
+        const workId = payload.workId || activeWorkRef?.workId;
+        if (!workspacePath || !workId || !payload.nodeId) {
+            return { success: false, message: '缺少工作或节点标识。' };
+        }
+        const res = await projectStore.createNodeVersion({
+            workspacePath,
+            workId,
+            nodeId: payload.nodeId,
+            label: payload.label || '',
+            createTopic,
+            appDataRoot: host.appDataRoot,
+        });
+        nodeRunner.syncWork(res.state);
+        return { success: true, data: res };
+    }));
+
+    handleChannel(NODE_VERSION_SWITCH, guardBlueprint(async (payload = {}) => {
+        const workspacePath = payload.workspacePath || activeWorkRef?.workspacePath;
+        const workId = payload.workId || activeWorkRef?.workId;
+        if (!workspacePath || !workId || !payload.nodeId) {
+            return { success: false, message: '缺少工作或节点标识。' };
+        }
+        const res = await projectStore.switchNodeVersion({
+            workspacePath,
+            workId,
+            nodeId: payload.nodeId,
+            version: payload.version,
+            appDataRoot: host.appDataRoot,
+        });
+        nodeRunner.syncWork(res.state);
+        return { success: true, data: res };
+    }));
+
+    handleChannel(SNAPSHOTS_LIST, guardBlueprint(async (payload = {}) => {
+        const workspacePath = payload.workspacePath || activeWorkRef?.workspacePath;
+        if (!workspacePath) return { success: false, message: '请先打开一个蓝图工作。' };
+        const list = await snapshotManager.listSnapshots({ workspacePath, limit: payload.limit });
+        return { success: true, data: list };
+    }));
+
+    handleChannel(SNAPSHOT_CAPTURE, guardBlueprint(async (payload = {}) => {
+        const workspacePath = payload.workspacePath || activeWorkRef?.workspacePath;
+        if (!workspacePath) return { success: false, message: '请先打开一个蓝图工作。' };
+        const res = await snapshotManager.captureSnapshot({ workspacePath, label: payload.label || 'manual snapshot' });
+        return { success: true, data: res };
     }));
 
     // S3.3 / N13：节点级单路 Flowlock 开关（agentId 级单例；外部 CLI 节点禁止）。
@@ -1456,7 +1568,7 @@ function register(host) {
             proposalId: payload.proposalId,
             selectedKeys: payload.selectedKeys,
             agentOverrides: payload.agentOverrides,
-            createTopic: createTopicFn,
+            createTopic,
             appDataRoot: host.appDataRoot,
         });
         let nextState = res.state;
@@ -1475,6 +1587,25 @@ function register(host) {
         }
         nodeRunner.syncWork(nextState);
         return { success: true, data: { ...res, state: nextState } };
+    }));
+
+    handleChannel(PROPOSAL_UPDATE, guardBlueprint(async (payload = {}) => {
+        const workspacePath = payload.workspacePath || activeWorkRef?.workspacePath;
+        const workId = payload.workId || activeWorkRef?.workId;
+        if (!workspacePath || !workId || !payload.proposalId) {
+            return { success: false, message: '缺少工作或分工方案标识。' };
+        }
+        const res = await projectStore.updateNodeProposalItems({
+            workspacePath,
+            workId,
+            proposalId: payload.proposalId,
+            items: payload.items,
+            title: payload.title,
+            summary: payload.summary,
+            appDataRoot: host.appDataRoot,
+        });
+        nodeRunner.syncWork(res.state);
+        return { success: true, data: res.state, proposal: res.proposal };
     }));
 
     handleChannel(PROPOSAL_DISMISS, guardBlueprint(async (payload = {}) => {

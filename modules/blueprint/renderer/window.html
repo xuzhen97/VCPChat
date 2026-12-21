@@ -46,10 +46,15 @@
                     <input type="checkbox" id="bp-keep-external-alive">
                     <span>外部任务续跑</span>
                 </label>
+                <label class="bp-topbar-ctrl bp-topbar-check" id="bp-auto-inbox-wrap" hidden title="节点每轮自然结束时自动生成一条收件箱待办（用户直接回复节点时自动消单）">
+                    <input type="checkbox" id="bp-auto-inbox">
+                    <span>轮后自动收件</span>
+                </label>
                 <label class="bp-topbar-ctrl" id="bp-autowake-wrap" hidden title="子节点交回关键事件回执时是否自动唤醒 N0 总控 Agent">
                     <input type="checkbox" id="bp-active-autowake">
                     <span>唤醒总控</span>
                 </label>
+                <button type="button" class="bp-cmd-btn" id="bp-toggle-direction" hidden title="切换画布纵向/横向树形排布">纵向布局</button>
                 <button type="button" class="bp-cmd-btn bp-cmd-primary" id="bp-open-add-node" hidden>+ 添加节点</button>
                 <button type="button" class="bp-cmd-btn" id="bp-save-as-template" hidden title="将当前蓝图节点树存为可在首页复用的工作模板">存为模板</button>
                 <button type="button" class="bp-cmd-btn" id="bp-toggle-skin" title="切换夜间图纸 / 工程白图">图纸配色</button>

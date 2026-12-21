@@ -1536,3 +1536,53 @@ test('蓝图嵌入视图体验一致性：深浅主题联动、节点覆盖模�
     assert.match(embedCss, /data-bp-embed-theme="dark"/);
     assert.match(embedCss, /data-bp-embed-theme="light"/);
 });
+
+test('M0 回归：NODE_DELETE / NODE_MOVE / NODE_DESCRIPTION 不引用未定义 targetNode/model 且删节点时安全清理内嵌视图', () => {
+    const indexSrc = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'index.js'), 'utf8');
+    const delBlock = indexSrc.slice(indexSrc.indexOf('handleChannel(NODE_DELETE,'), indexSrc.indexOf('handleChannel(NODE_MOVE,'));
+    const moveBlock = indexSrc.slice(indexSrc.indexOf('handleChannel(NODE_MOVE,'), indexSrc.indexOf('handleChannel(NODE_MODEL,'));
+    const descBlock = indexSrc.slice(indexSrc.indexOf('handleChannel(NODE_DESCRIPTION,'), indexSrc.indexOf('handleChannel(WORK_SETTINGS,'));
+
+    assert.doesNotMatch(delBlock, /\btargetNode\b/, 'NODE_DELETE 不应引用未定义 targetNode');
+    assert.doesNotMatch(delBlock, /\bnodeModel:\s*model\b/, 'NODE_DELETE 不应引用未定义 model');
+    assert.match(delBlock, /deletedEmbedActive/, 'NODE_DELETE 应安全清理已删除节点对应的内嵌视图');
+
+    assert.doesNotMatch(moveBlock, /\btargetNode\b/, 'NODE_MOVE 不应引用未定义 targetNode');
+    assert.doesNotMatch(moveBlock, /\bnodeModel:\s*model\b/, 'NODE_MOVE 不应引用未定义 model');
+
+    assert.doesNotMatch(descBlock, /\bnodeModel:\s*model\b/, 'NODE_DESCRIPTION 不应引用未定义 model');
+    assert.doesNotMatch(indexSrc, /\bcreateTopicFn\b/, 'PROPOSAL_APPLY 不应引用未定义 createTopicFn');
+    assert.doesNotMatch(indexSrc, /\bcreateBlueprintTopic\b/, 'NODE_VERSION_CREATE 不应引用未定义 createBlueprintTopic');
+});
+
+test('M1 画布对齐：预览分工节点、拖拽挪节点、横纵布局切换、卡片标记色与自动收件接线完整', () => {
+    assert.ok(preloadApi.api.blueprintNodePin, 'preloadApi 应暴露 blueprintNodePin');
+    assert.ok(preloadApi.api.blueprintProposalUpdate, 'preloadApi 应暴露 blueprintProposalUpdate');
+    const html = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'window.html'), 'utf8');
+    assert.match(html, /id="bp-toggle-direction"/);
+    assert.match(html, /id="bp-auto-inbox"/);
+    const windowJs = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'window.js'), 'utf8');
+    assert.match(windowJs, /function buildProposalPreviewCard\(/);
+    assert.match(windowJs, /text\/x-blueprint-node-id/);
+    assert.match(windowJs, /canvasDirection === 'horizontal'/);
+    assert.match(windowJs, /blueprintNodePin/);
+});
+
+test('嵌入聊天同步回归：forwardEmbedStream 兼容 itemId、deferredEmbedRefreshTopics 补刷终稿且僵尸清理兜底同步', () => {
+    const indexSrc = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'index.js'), 'utf8');
+    assert.match(indexSrc, /ctx\.agentId \|\| ctx\.itemId \|\| payload\?\.agentId/);
+    assert.match(indexSrc, /deferredEmbedRefreshTopics/);
+    assert.match(indexSrc, /flushDeferredEmbedRefresh/);
+
+    const rendererIdx = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'index.js'), 'utf8');
+    const sweepBlock = rendererIdx.slice(rendererIdx.indexOf('const sweepZombieStreamBubble'), rendererIdx.indexOf('const handleMirroredStream'));
+    assert.match(sweepBlock, /syncHistoryFromFile/, '清理僵尸流气泡后应兜底同步历史确保终稿呈现');
+});
+
+test('审批审计增强：收件箱审批/验收卡片支持预览完整文件、定位文件、查看节点对话与展开全文', () => {
+    const windowJs = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'window.js'), 'utf8');
+    assert.match(windowJs, /bp-inbox-audit-bar/);
+    assert.match(windowJs, /预览完整文件/);
+    assert.match(windowJs, /查看节点对话/);
+    assert.match(windowJs, /data-proposal-id/);
+});

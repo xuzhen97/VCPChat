@@ -6,6 +6,7 @@
 // - 只注入工作区、当前蓝图工作、节点契约与分工表条目，不注入其他节点的对话历史
 
 const { resolveNodePacks, formatResolvedPacksLines } = require('./packStore');
+const { resolveNodeFramework, formatFrameworkPromptLines } = require('./frameworkStore');
 
 const ARTIFACT_STATUS_LABELS = {
     draft: '草案',
@@ -27,7 +28,7 @@ function formatArtifactMeta(artifact, nodeNameById, consumedVersion = null) {
     return [header, ...details].join('\n');
 }
 
-function buildNodeSystemPrompt({ work, node, resolvedPacks = null }) {
+function buildNodeSystemPrompt({ work, node, resolvedPacks = null, resolvedFramework = null, includeTalkReminder = false }) {
     const marker = `<!-- blueprint-node-context:${node.id} -->`;
     const lines = [
         marker,
@@ -48,6 +49,13 @@ function buildNodeSystemPrompt({ work, node, resolvedPacks = null }) {
     const packLines = formatResolvedPacksLines(resolvedPacks);
     if (packLines.length > 0) {
         lines.push(...packLines);
+    }
+    const fwLines = formatFrameworkPromptLines(resolvedFramework, {
+        activeTacticId: node.activeTacticId || '',
+        includeTalkReminder: Boolean(includeTalkReminder),
+    });
+    if (fwLines.length > 0) {
+        lines.push(...fwLines);
     }
     if (node.worktreePath) {
         lines.push(`- 独立工作树路径（git worktree）：${node.worktreePath}${node.isolation?.branch ? `（分支：${node.isolation.branch}）` : ''} — 请优先在此隔离工作树目录内修改代码，避免直接修改主工作区同名文件引发并行冲突。`);
@@ -244,6 +252,8 @@ function createPromptInjector() {
     const byTopicId = new Map();
     // `${kind}:${id}` -> pack
     const packMap = new Map();
+    let userFrameworkBlocks = [];
+    const workFrameworkBlocks = new Map();
 
     function setPacks(packs = []) {
         packMap.clear();
@@ -253,6 +263,11 @@ function createPromptInjector() {
                 packMap.set(`${pack.kind}:${pack.id}`, pack);
             }
         }
+    }
+
+    function setFrameworkBlocks({ userBlocks, workId, workBlocks } = {}) {
+        if (Array.isArray(userBlocks)) userFrameworkBlocks = userBlocks;
+        if (workId && Array.isArray(workBlocks)) workFrameworkBlocks.set(workId, workBlocks);
     }
 
     function indexWork(workState) {
@@ -278,7 +293,18 @@ function createPromptInjector() {
         if (entry.node.agentId !== context.agentId) return messages;
         if (entry.node.nodeType === 'external') return messages;
         const resolvedPacks = resolveNodePacks(packMap, entry.node);
-        const { marker, text } = buildNodeSystemPrompt({ ...entry, resolvedPacks });
+        const resolvedFramework = resolveNodeFramework({
+            node: entry.node,
+            masterPack: resolvedPacks?.master || null,
+            userBlocks: userFrameworkBlocks,
+            workBlocks: workFrameworkBlocks.get(entry.work?.id) || [],
+        });
+        const { marker, text } = buildNodeSystemPrompt({
+            ...entry,
+            resolvedPacks,
+            resolvedFramework,
+            includeTalkReminder: Boolean(context?.includeTalkReminder),
+        });
         return injectIntoMessages(messages, text, marker);
     }
 
@@ -301,6 +327,7 @@ function createPromptInjector() {
 
     return {
         setPacks,
+        setFrameworkBlocks,
         indexWork,
         handleRequestMessages,
         handleRequestModelConfig,

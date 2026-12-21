@@ -13,7 +13,9 @@ const fs = require('fs-extra');
 const projectStore = require('./projectStore');
 const { createExternalRunner } = require('./externalRunner');
 const { ensureTopicUserSeed } = require('./topicBridge');
-const { resolveNodePacks } = require('./packStore');
+const { resolveNodePacks, listPacks } = require('./packStore');
+const frameworkStore = require('./frameworkStore');
+const tacticSelector = require('./tacticSelector');
 const worktreeManager = require('./worktreeManager');
 const {
     buildAgyCliArgs,
@@ -183,10 +185,22 @@ function extractAskUserBlocks(rawText) {
         .filter(Boolean);
 }
 
+function normalizeNoteDedupText(text) {
+    return String(text || '')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
 function extractSendNoteBlocks(rawText) {
     return extractTaggedJsonItems(rawText, '<<<[BLUEPRINT_SEND_NOTE]>>>', '<<<[END_BLUEPRINT_SEND_NOTE]>>>')
         .map((item) => {
-            const toNodeId = typeof item.toNodeId === 'string' ? item.toNodeId.trim() : '';
+            const toNodeId = typeof item.toNodeId === 'string'
+                ? item.toNodeId.trim()
+                : (typeof item.to_node_id === 'string'
+                    ? item.to_node_id.trim()
+                    : (typeof item.to_node === 'string'
+                        ? item.to_node.trim()
+                        : (typeof item.to === 'string' ? item.to.trim() : '')));
             const content = typeof item.content === 'string' ? item.content.trim() : '';
             if (!toNodeId || !content) return null;
             return {
@@ -1182,6 +1196,25 @@ function createNodeRunner({
             if (!ignoreQuestionGate && gates.pendingQuestions.length > 0) {
                 throw new Error(`收件箱拦截：节点「${node.name}」有待用户回复的提问「${gates.pendingQuestions[0].title}」，请先在收件箱回复或直接发送指令`);
             }
+            // M1 对齐参考版「你开口」：用户直接发消息给节点时自动消掉该节点的待回复提问收件项
+            if (ignoreQuestionGate && gates.pendingQuestions.length > 0) {
+                for (const qItem of gates.pendingQuestions) {
+                    try {
+                        const resolvedQ = await projectStore.resolveInboxItem({
+                            workspacePath: work.workspace.path,
+                            workId: work.id,
+                            itemId: qItem.id,
+                            status: 'answered',
+                            replyText: '用户已在节点对话中直接回复',
+                            appDataRoot,
+                        });
+                        work = resolvedQ.state;
+                        syncWork(work);
+                    } catch (error) {
+                        logger.warn?.('[BlueprintRunner] 自动消单提问收件项失败:', error?.message || error);
+                    }
+                }
+            }
         }
 
         const isoPrepared = await ensureNodeIsolationPrepared(work, node);
@@ -1207,6 +1240,50 @@ function createNodeRunner({
         })();
         const historyQueue = typeof getHistoryQueue === 'function' ? getHistoryQueue() : null;
         const agentConfigManager = typeof getAgentConfigManager === 'function' ? getAgentConfigManager() : null;
+
+        // M2：轮前 Selector 动态阶段路由（当节点解析出 >=1 个 before_turn tactic 时，自动路由并更新 activeTacticId）
+        try {
+            const allPacks = await listPacks(appDataRoot).catch(() => []);
+            const masterPack = node.masterId
+                ? allPacks.find((p) => p && p.kind === 'master' && p.id === node.masterId) || null
+                : null;
+            const resolvedFw = frameworkStore.resolveNodeFramework({ node, masterPack });
+            const tactics = resolvedFw.before_turn || [];
+            if (tactics.length > 0) {
+                let recentMessages = [];
+                if (historyQueue?.read) {
+                    const hist = await historyQueue.read(scope).catch(() => []);
+                    recentMessages = (Array.isArray(hist) ? hist : []).slice(-6).map((m) => ({
+                        role: m?.role || 'user',
+                        text: projectStore.extractMessageText(m?.content),
+                    }));
+                }
+                const bgTransport = typeof getBackgroundTransport === 'function'
+                    ? (() => { try { return getBackgroundTransport(); } catch { return null; } })()
+                    : null;
+                const selRes = await tacticSelector.selectTacticForTurn({
+                    tactics,
+                    currentTacticId: node.activeTacticId || '',
+                    recentMessages,
+                    incomingMessage: projectStore.extractMessageText(message?.content),
+                    model: work.settings?.selectorModel || node.model || '',
+                    transport: bgTransport,
+                });
+                if (selRes.tacticId && selRes.tacticId !== (node.activeTacticId || '')) {
+                    const tacUpd = await projectStore.updateNodeState({
+                        workspacePath: work.workspace.path,
+                        workId: work.id,
+                        nodeId: node.id,
+                        patch: { activeTacticId: selRes.tacticId },
+                    });
+                    work = tacUpd.state;
+                    node = tacUpd.node;
+                    syncWork(work);
+                }
+            }
+        } catch (error) {
+            logger.warn?.('[BlueprintRunner] 轮前 Selector 阶段路由降级:', error?.message || error);
+        }
         // 若宿主支持 chat:request-model-config 钩子，直接走原生 admission 流式链路，
         // 由 promptInjector.handleRequestModelConfig 在发请求前透明覆写模型（保留完整流式+双端状态同步）；
         // 仅在独立单测等无原生钩子环境回退到后台非流式 runModelOverrideTurn。
@@ -2195,6 +2272,23 @@ function createNodeRunner({
         const messageId = message?.id || '';
         const receiptKey = `${entry.workId}:${entry.nodeId}:${messageId}`;
         const rawMessageText = projectStore.extractMessageText(message?.content);
+        const briefSummary = typeof projectStore.extractBriefSummary === 'function'
+            ? projectStore.extractBriefSummary(rawMessageText, 80)
+            : '';
+        if (briefSummary) {
+            try {
+                const briefUpd = await projectStore.updateNodeState({
+                    workspacePath: entry.workspacePath,
+                    workId: entry.workId,
+                    nodeId: entry.nodeId,
+                    patch: { briefSummary },
+                });
+                work = briefUpd.state;
+                syncWork(work);
+            } catch (error) {
+                logger.warn?.('[BlueprintRunner] 更新节点一句话摘要失败:', error?.message || error);
+            }
+        }
 
         // S1.6：若本节点带着版本过期告警完成了新回合，自动核销回合启动前已存在的过期标记
         const currentNodeBefore = work?.nodes?.find((n) => n && n.id === entry.nodeId);
@@ -2286,9 +2380,24 @@ function createNodeRunner({
         const sendNoteBlocks = extractSendNoteBlocks(rawMessageText);
         if (sendNoteBlocks.length > 0 && !postedReceipts.has(`note_send:${receiptKey}`)) {
             postedReceipts.add(`note_send:${receiptKey}`);
+            const seenBlockKeys = new Set();
             for (const block of sendNoteBlocks) {
-                const noteDedupKey = `${String(block.toNodeId || '').trim()}::${String(block.content || '').trim()}`;
-                if (toolTracker?.sentNoteKeys?.has(noteDedupKey)) continue;
+                const resolvedTarget = projectStore.resolveNodeRef(work?.nodes || [], block.toNodeId);
+                const canonicalTargetId = resolvedTarget?.id || String(block.toNodeId || '').trim();
+                const normContent = normalizeNoteDedupText(block.content);
+                const rawKey = `${String(block.toNodeId || '').trim()}::${normContent}`;
+                const canonicalKey = `${canonicalTargetId}::${normContent}`;
+                if (seenBlockKeys.has(canonicalKey)) continue;
+                if (toolTracker?.sentNoteKeys?.has(rawKey) || toolTracker?.sentNoteKeys?.has(canonicalKey)) continue;
+                // 若本轮工具 SendNote 已向同一目标节点发送过内容高度一致/包含关系的纸条，也视为重复
+                const alreadySentSameTarget = Array.isArray(toolTracker?.sentNotes)
+                    && toolTracker.sentNotes.some((n) => {
+                        if (!n || n.toNodeId !== canonicalTargetId) return false;
+                        const prevNorm = normalizeNoteDedupText(n.content);
+                        return prevNorm === normContent || (prevNorm.length >= 12 && normContent.includes(prevNorm)) || (normContent.length >= 12 && prevNorm.includes(normContent));
+                    });
+                if (alreadySentSameTarget) continue;
+                seenBlockKeys.add(canonicalKey);
                 try {
                     const sentRes = await sendNote({
                         workspacePath: entry.workspacePath,
@@ -2363,12 +2472,53 @@ function createNodeRunner({
             }
         }
 
+        // M1：可选「轮次结束自动入收件箱」（对齐参考版 放收件：末尾问号为 question，否则为轻量审阅）
+        const isControlSelf = work?.controlTopic?.topicId && work.controlTopic.topicId === scope.topicId;
+        if (!isControlSelf
+            && work?.settings?.autoInboxOnTurnEnd === true
+            && createdInboxItems.length === 0
+            && createdProposals.length === 0
+            && briefSummary
+            && messageId
+            && !postedReceipts.has(`autoinbox:${receiptKey}`)) {
+            postedReceipts.add(`autoinbox:${receiptKey}`);
+            const hasPendingSame = Array.isArray(work?.inbox)
+                && work.inbox.some((it) => it && it.nodeId === entry.nodeId && it.status === 'pending');
+            if (!hasPendingSame) {
+                const isQuestion = /[?？]\s*$/.test(briefSummary);
+                try {
+                    const autoItem = await projectStore.createInboxItem({
+                        workspacePath: entry.workspacePath,
+                        workId: entry.workId,
+                        kind: isQuestion ? 'question' : 'completion_review',
+                        nodeId: entry.nodeId,
+                        title: isQuestion
+                            ? `节点提问：${entry.nodeCode ? `${entry.nodeCode} ` : ''}${entry.nodeName}`.trim()
+                            : `轮次待看：${entry.nodeCode ? `${entry.nodeCode} ` : ''}${entry.nodeName}`.trim(),
+                        prompt: briefSummary,
+                        options: isQuestion ? [] : ['通过并标记完成', '继续修改'],
+                        appDataRoot,
+                    });
+                    work = autoItem.state;
+                    syncWork(work);
+                    createdInboxItems.push(autoItem.item);
+                    emitEvent({
+                        type: 'inbox-updated',
+                        workId: entry.workId,
+                        item: autoItem.item,
+                        state: work,
+                    });
+                } catch (error) {
+                    logger.warn?.('[BlueprintRunner] 自动生成轮次收件项失败:', error?.message || error);
+                }
+            }
+        }
+
         // N14 回执最小化：普通回合的回复正文只留在节点话题与工作台，不再逐回合复读进控制话题。
         // 仅当本轮产出可追踪的硬事件（制品/收件箱待办/分工方案）才回执一条结构化事件摘要；
         // 节点间获取信息走 promptInjector 注入 + BlueprintController 只读查询 + 制品/纸条/收件箱通道。
         // 是否唤醒总控仍由 controlTopic.autoWake 决定。
         const digestLines = buildTurnEventDigest({ publishedArtifacts, createdInboxItems, createdProposals });
-        const isControlSelf = work?.controlTopic?.topicId && work.controlTopic.topicId === scope.topicId;
         let receiptPosted = false;
         if (!isControlSelf && work?.controlTopic?.agentId && work.controlTopic.topicId
             && admission?.submit && messageId && !postedReceipts.has(receiptKey)) {
@@ -3061,8 +3211,9 @@ function createNodeRunner({
                 });
                 const tracker = getTurnToolTracker(entry.topicId, true);
                 if (tracker) {
-                    tracker.sentNoteKeys.add(`${toRef}::${content}`);
-                    tracker.sentNoteKeys.add(`${sentRes.note.toNodeId}::${content}`);
+                    const normContent = normalizeNoteDedupText(content);
+                    tracker.sentNoteKeys.add(`${toRef}::${normContent}`);
+                    tracker.sentNoteKeys.add(`${sentRes.note.toNodeId}::${normContent}`);
                     tracker.sentNotes.push(sentRes.note);
                 }
                 return {

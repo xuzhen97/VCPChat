@@ -3672,3 +3672,67 @@ body[data-bp-skin="paper"] .bp-chip-pack {
     color: var(--bp-accent);
     font-weight: 600;
 }
+
+/* ---------- M1: 横向树形布局、画布预览提案节点、拖拽落点与卡片标记色 ---------- */
+.bp-tree-root[data-direction="horizontal"] {
+    flex-direction: column;
+    align-items: flex-start;
+}
+.bp-tree-root[data-direction="horizontal"] .bp-tree-branch {
+    flex-direction: row;
+    align-items: center;
+    gap: 44px;
+}
+.bp-tree-root[data-direction="horizontal"] .bp-tree-children {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 20px;
+}
+.bp-node-card.is-proposal-preview {
+    border-style: dashed;
+    opacity: 0.84;
+    background: color-mix(in srgb, var(--bp-surface, #1a2130) 78%, transparent);
+}
+.bp-wires path.bp-wire-preview {
+    stroke-dasharray: 5 4;
+    opacity: 0.7;
+}
+.bp-node-card.is-dragging {
+    opacity: 0.55;
+}
+.bp-node-card.is-drop-target {
+    outline: 2px dashed var(--bp-accent, #38bdf8);
+    outline-offset: 4px;
+}
+.bp-card-pin {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    border: 1.5px solid color-mix(in srgb, currentColor 45%, transparent);
+    background: transparent;
+    padding: 0;
+    cursor: pointer;
+    flex: 0 0 auto;
+}
+.bp-card-pin[data-pin="amber"], .bp-node-card[data-pin="amber"] .bp-card-pin { background: #f59e0b; border-color: #f59e0b; }
+.bp-card-pin[data-pin="cyan"], .bp-node-card[data-pin="cyan"] .bp-card-pin { background: #06b6d4; border-color: #06b6d4; }
+.bp-card-pin[data-pin="rose"], .bp-node-card[data-pin="rose"] .bp-card-pin { background: #f43f5e; border-color: #f43f5e; }
+.bp-card-pin[data-pin="emerald"], .bp-node-card[data-pin="emerald"] .bp-card-pin { background: #10b981; border-color: #10b981; }
+.bp-node-card[data-pin="amber"] { box-shadow: inset 0 2px 0 #f59e0b; }
+.bp-node-card[data-pin="cyan"] { box-shadow: inset 0 2px 0 #06b6d4; }
+.bp-node-card[data-pin="rose"] { box-shadow: inset 0 2px 0 #f43f5e; }
+.bp-node-card[data-pin="emerald"] { box-shadow: inset 0 2px 0 #10b981; }
+
+/* ---------- 审批卡片审计快捷栏与全文展开 ---------- */
+.bp-inbox-audit-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 6px;
+}
+.bp-art-summary.is-collapsible.is-collapsed {
+    display: -webkit-box;
+    -webkit-line-clamp: 4;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+}

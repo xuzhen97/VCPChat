@@ -100,8 +100,13 @@ export function install(context = {}) {
                         if (!bubble) return;
                         if (!bubble.classList.contains('streaming') && !bubble.classList.contains('thinking')) return;
                         try { messageRenderer.discardStreamingMessage?.(messageId); } catch { /* ignore */ }
-                        // discard 只清运行态不移除 DOM：主动摘除僵尸气泡，终稿落盘刷新会恢复完整消息
+                        // discard 只清运行态不移除 DOM：主动摘除僵尸气泡，并兜底同步一次历史确保终稿呈现
                         try { bubble.remove(); } catch { /* ignore */ }
+                        const selected = refs?.currentSelectedItem?.get?.();
+                        const curTopic = refs?.currentTopicId?.get?.();
+                        if (selected?.id && curTopic) {
+                            void chatManager?.syncHistoryFromFile?.(selected.id, 'agent', curTopic);
+                        }
                     }, 1500);
                     timer?.unref?.();
                     sweepTimers.set(messageId, timer);

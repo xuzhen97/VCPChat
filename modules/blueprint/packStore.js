@@ -101,6 +101,8 @@ function normalizePack(raw, { source = 'user', overridesBuiltin = false } = {}) 
         sourcePath: typeof raw.sourcePath === 'string' ? raw.sourcePath.trim() : '',
         source: source === 'builtin' ? 'builtin' : 'user',
         overridesBuiltin: Boolean(overridesBuiltin),
+        tactics: kind === 'master' && Array.isArray(raw.tactics) ? raw.tactics : [],
+        frameworkBlocks: kind === 'master' && Array.isArray(raw.frameworkBlocks) ? raw.frameworkBlocks : [],
         updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt : now,
     };
 }
@@ -147,6 +149,20 @@ const BUILTIN_PACKS = Object.freeze([
             '1. 修改代码前先读取上游契约文档及现存模块代码；若处于独立 git worktree 与专属 V 工程，务必只在该隔离工作树目录内改动并绑定给定 projectId。',
             '2. 严守模块边界，不修改无关公共文件；重复逻辑及时收拢复用，并对空值/异常/跨平台路径做好防护。',
             '3. 完成编码后运行对应测试或自检命令，把真实改动路径、验证结果与产出入口通过 BLUEPRINT_PUBLISH_ARTIFACT 登记交付。',
+        ].join('\n'),
+        source: 'builtin',
+        updatedAt: 1734480000000,
+    },
+    {
+        id: 'master_spark_explorer',
+        kind: 'master',
+        name: '灵感探索大师',
+        summary: '在发散构思（Spark）与收敛落地（Run）之间按轮次动态切换，适合原型验证与开放探索任务。',
+        tags: ['探索', '原型', '多阶段'],
+        content: [
+            '你正在担任蓝图工作台的灵感与原型探索专家：',
+            '1. 方向未定前聚焦多路径对比与低成本验证，快速暴露关键风险。',
+            '2. 方案拍板后迅速切入收敛执行，产出真实可验收的文件与制品，不陷入无休止发散。',
         ].join('\n'),
         source: 'builtin',
         updatedAt: 1734480000000,

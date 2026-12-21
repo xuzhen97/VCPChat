@@ -58,7 +58,13 @@ module.exports = {
         blueprintNodeAckStale: invoke('blueprint:node-ack-stale', 'payload').roles('utility'),
         // 蓝图窗口用（S1.7）：分工方案确认建节点 / 忽略，以及在 VCPChat 主窗口打开节点对应话题
         blueprintNodeOpenInChat: invoke('blueprint:node-open-in-chat', 'payload').roles('utility'),
+        blueprintNodePin: invoke('blueprint:node-pin', 'payload').roles('utility'),
+        blueprintCreateNodeVersion: invoke('blueprint:node-version-create', 'payload').roles('utility'),
+        blueprintSwitchNodeVersion: invoke('blueprint:node-version-switch', 'payload').roles('utility'),
+        blueprintListSnapshots: invoke('blueprint:snapshots-list', 'payload').roles('utility'),
+        blueprintCaptureSnapshot: invoke('blueprint:snapshot-capture', 'payload').roles('utility'),
         blueprintProposalApply: invoke('blueprint:proposal-apply', 'payload').roles('utility'),
+        blueprintProposalUpdate: invoke('blueprint:proposal-update', 'payload').roles('utility'),
         blueprintProposalDismiss: invoke('blueprint:proposal-dismiss', 'payload').roles('utility'),
         // 蓝图窗口用（S2.2）：agy 外部执行器可用性探测、模型列表与作业查询
         blueprintProbeExternalCli: invoke('blueprint:external-probe', 'payload').roles('utility'),
