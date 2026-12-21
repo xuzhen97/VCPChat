@@ -56,45 +56,76 @@ export function install(context = {}) {
                 badge.textContent = `节点模型: ${clean}`;
                 badge.title = `当前节点已覆写模型为 ${clean}（在蓝图左侧「节点信息」中可修改或恢复跟随默认）`;
             };
-            chatAPI.onBlueprintEmbedSwitchTopic(async ({ agentId, topicId, refresh = false, nodeModel, theme } = {}) => {
+            let activeTopicEpoch = 0;
+            let switchQueue = Promise.resolve();
+            let desiredScopeKey = '';
+            const mirroredIds = new Set();
+            const nativeOwnedIds = new Set();
+            const streamQueues = new Map();
+            const sweepTimers = new Map();
+            const clearSweepTimer = (messageId) => {
+                const timer = sweepTimers.get(messageId);
+                if (timer) {
+                    clearTimeout(timer);
+                    sweepTimers.delete(messageId);
+                }
+            };
+            const resetEmbedStreamState = () => {
+                activeTopicEpoch += 1;
+                mirroredIds.clear();
+                nativeOwnedIds.clear();
+                streamQueues.clear();
+                for (const timer of sweepTimers.values()) {
+                    clearTimeout(timer);
+                }
+                sweepTimers.clear();
+            };
+
+            chatAPI.onBlueprintEmbedSwitchTopic((payload = {}) => {
+                const { agentId, topicId, refresh = false, nodeModel, theme } = payload || {};
                 if (theme) syncEmbedTheme(theme);
                 if (nodeModel !== undefined) syncEmbedNodeModel(nodeModel);
-                if (!agentId || !topicId) return;
-                try {
-                    if (refs?.currentSelectedItem?.get?.()?.id !== agentId) {
-                        const item = itemListManager?.findItemById?.(agentId, 'agent');
-                        if (!item) return;
-                        await chatManager?.selectItem?.(item.id, 'agent', item.name, item.avatarUrl, item.config || item);
-                    }
-                    if (refs?.currentTopicId?.get?.() !== topicId) {
-                        await chatManager?.selectTopic?.(topicId);
-                    } else if (refresh) {
-                        await chatManager?.syncHistoryFromFile?.(agentId, 'agent', topicId);
-                    }
-                    if (nodeModel !== undefined) syncEmbedNodeModel(nodeModel);
-                } catch (error) {
-                    console.warn('[BlueprintEmbed] switch topic failed:', error?.message || error);
+                if (!agentId || !topicId) return Promise.resolve();
+
+                const targetKey = `${agentId}::${topicId}`;
+                const scopeChanged = desiredScopeKey !== targetKey;
+                desiredScopeKey = targetKey;
+                if (scopeChanged) {
+                    resetEmbedStreamState();
                 }
+
+                switchQueue = switchQueue.then(async () => {
+                    if (desiredScopeKey !== targetKey) return;
+                    try {
+                        const agentSwitched = refs?.currentSelectedItem?.get?.()?.id !== agentId;
+                        if (agentSwitched) {
+                            const item = itemListManager?.findItemById?.(agentId, 'agent');
+                            if (!item) return;
+                            await chatManager?.selectItem?.(item.id, 'agent', item.name, item.avatarUrl, item.config || item);
+                            if (desiredScopeKey !== targetKey) return;
+                        }
+                        if (refs?.currentTopicId?.get?.() !== topicId) {
+                            await chatManager?.selectTopic?.(topicId);
+                        } else if (refresh || agentSwitched) {
+                            await chatManager?.syncHistoryFromFile?.(agentId, 'agent', topicId);
+                        }
+                        if (nodeModel !== undefined) syncEmbedNodeModel(nodeModel);
+                    } catch (error) {
+                        console.warn('[BlueprintEmbed] switch topic failed:', error?.message || error);
+                    }
+                });
+                return switchQueue;
             });
             if (typeof chatAPI?.onBlueprintEmbedStreamEvent === 'function' && messageRenderer) {
-                const mirroredIds = new Set();
-                const streamQueues = new Map();
-                const sweepTimers = new Map();
-                const clearSweepTimer = (messageId) => {
-                    const timer = sweepTimers.get(messageId);
-                    if (timer) {
-                        clearTimeout(timer);
-                        sweepTimers.delete(messageId);
-                    }
-                };
                 /** terminal 未能收尾时（流中刷新竞态 / 初始化状态丢失），活跃流状态残留会把气泡
                  * 永久锁在流式态（syncHistoryFromFile 的活跃流保护反而固化它）。
                  * 延迟验证仍处流式/思考态则主动 discard；终稿落盘的刷新会恢复完整消息。 */
-                const sweepZombieStreamBubble = (messageId) => {
+                const sweepZombieStreamBubble = (messageId, epoch) => {
                     if (!messageId || typeof document === 'undefined') return;
                     clearSweepTimer(messageId);
                     const timer = setTimeout(() => {
                         sweepTimers.delete(messageId);
+                        if (epoch !== activeTopicEpoch) return;
                         if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return;
                         const bubble = document.querySelector(`.message-item[data-message-id="${messageId}"]`);
                         if (!bubble) return;
@@ -111,13 +142,16 @@ export function install(context = {}) {
                     timer?.unref?.();
                     sweepTimers.set(messageId, timer);
                 };
-                const handleMirroredStream = async (payload = {}) => {
+                const handleMirroredStream = async (payload = {}, epoch = activeTopicEpoch) => {
+                    if (epoch !== activeTopicEpoch) return;
                     const messageId = String(payload?.messageId || '').trim();
                     if (!messageId) return;
+                    if (nativeOwnedIds.has(messageId)) return;
                     const ctx = payload?.context || {};
                     const selected = refs?.currentSelectedItem?.get?.();
                     const curTopic = refs?.currentTopicId?.get?.();
                     if (!selected?.id || !curTopic || ctx.agentId !== selected.id || ctx.topicId !== curTopic) return;
+                    if (desiredScopeKey && desiredScopeKey !== `${selected.id}::${curTopic}`) return;
                     const contextObj = {
                         agentId: ctx.agentId || selected.id,
                         agentName: ctx.agentName || selected.name || selected.id,
@@ -128,6 +162,14 @@ export function install(context = {}) {
                     };
                     if (payload.type === 'start') {
                         if (mirroredIds.has(messageId)) return;
+                        // 若当前嵌入视图自己已通过原生 vcp-stream-event 渲染该 messageId，跳过镜像避免双流打架
+                        const existingBubble = typeof document !== 'undefined' && typeof document.querySelector === 'function'
+                            ? document.querySelector(`.message-item[data-message-id="${messageId}"]`)
+                            : null;
+                        if (existingBubble && (existingBubble.classList.contains('streaming') || existingBubble.classList.contains('thinking'))) {
+                            nativeOwnedIds.add(messageId);
+                            return;
+                        }
                         clearSweepTimer(messageId);
                         mirroredIds.add(messageId);
                         const placeholder = {
@@ -143,18 +185,21 @@ export function install(context = {}) {
                             context: contextObj,
                         };
                         const el = await messageRenderer.renderMessage?.(placeholder, false, true);
+                        if (epoch !== activeTopicEpoch) return;
                         await messageRenderer.startStreamingMessage?.(placeholder, el);
                         window.updateSendButtonState?.();
                         return;
                     }
                     if (payload.type === 'data' && payload.chunk) {
                         if (!mirroredIds.has(messageId)) {
-                            await handleMirroredStream({ type: 'start', messageId, context: contextObj });
+                            await handleMirroredStream({ type: 'start', messageId, context: contextObj }, epoch);
+                            if (epoch !== activeTopicEpoch || nativeOwnedIds.has(messageId)) return;
                         }
                         messageRenderer.appendStreamChunk?.(messageId, payload.chunk, contextObj);
                         return;
                     }
                     if (payload.type === 'end' || payload.type === 'error') {
+                        if (!mirroredIds.has(messageId)) return;
                         const finishReason = payload.type === 'error' ? 'error' : (payload.aborted ? 'aborted' : (payload.finishReason || 'completed'));
                         try {
                             await messageRenderer.projectStreamTerminal?.(messageId, finishReason, contextObj);
@@ -163,16 +208,17 @@ export function install(context = {}) {
                         }
                         mirroredIds.delete(messageId);
                         window.updateSendButtonState?.();
-                        sweepZombieStreamBubble(messageId);
+                        sweepZombieStreamBubble(messageId, epoch);
                     }
                 };
                 // 按 messageId 串行化处理，避免 start 的异步渲染未完成时 data/end 抢跑造成竞态
                 const enqueueMirroredStream = (payload = {}) => {
                     const messageId = String(payload?.messageId || '').trim();
                     if (!messageId) return;
+                    const epoch = activeTopicEpoch;
                     const prev = streamQueues.get(messageId) || Promise.resolve();
                     const next = prev
-                        .then(() => handleMirroredStream(payload))
+                        .then(() => handleMirroredStream(payload, epoch))
                         .catch((error) => {
                             console.warn('[BlueprintEmbed] mirrored stream failed:', error?.message || error);
                         });

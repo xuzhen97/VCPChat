@@ -409,6 +409,16 @@ function register(host) {
             const topicId = payload?.context?.topicId || payload?.topicId || '';
             if (topicId) {
                 setTimeout(() => flushDeferredEmbedRefresh(topicId), 60);
+                setTimeout(() => {
+                    if (embedChatReady && embedChatView && !embedChatView.webContents.isDestroyed()
+                        && pendingEmbedScope && pendingEmbedScope.topicId === topicId) {
+                        const stillBusy = typeof nodeRunner.getActiveMessageId === 'function'
+                            && Boolean(nodeRunner.getActiveMessageId(topicId));
+                        if (!stillBusy) {
+                            embedChatView.webContents.send(EMBED_SWITCH_TOPIC, { ...pendingEmbedScope, refresh: true });
+                        }
+                    }
+                }, 420);
             }
         }
     });

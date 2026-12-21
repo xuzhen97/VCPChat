@@ -1577,6 +1577,9 @@ test('嵌入聊天同步回归：forwardEmbedStream 兼容 itemId、deferredEmbe
     const rendererIdx = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'index.js'), 'utf8');
     const sweepBlock = rendererIdx.slice(rendererIdx.indexOf('const sweepZombieStreamBubble'), rendererIdx.indexOf('const handleMirroredStream'));
     assert.match(sweepBlock, /syncHistoryFromFile/, '清理僵尸流气泡后应兜底同步历史确保终稿呈现');
+    assert.match(rendererIdx, /activeTopicEpoch/, '切话题时应递增 activeTopicEpoch 清理旧话题流式状态防串台');
+    assert.match(rendererIdx, /nativeOwnedIds/, '原生流已接管的消息应跳过镜像渲染防双流打架');
+    assert.match(rendererIdx, /switchQueue/, 'onBlueprintEmbedSwitchTopic 应串行排队防止 selectItem 默认话题竞态');
 });
 
 test('审批审计增强：收件箱审批/验收卡片支持预览完整文件、定位文件、查看节点对话与展开全文', () => {
