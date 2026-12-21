@@ -353,6 +353,7 @@ function createNodeRunner({
     getActiveWorkRef = () => null,
     onTriggerFlowlock = null,
     onStopFlowlock = null,
+    getFlowlockStatus = null,
     emitEvent = () => {},
     onWorkStateUpdated = () => {},
     logger = console,
@@ -1226,6 +1227,16 @@ function createNodeRunner({
             return dispatchExternalNodeTurn({ work, node, scope, message, admission });
         }
 
+        // 与 VCPChat 原生心流锁互斥语义对齐：若该 Agent 已被其他话题的心流锁占用，禁止其他节点抢占运行
+        if (typeof getFlowlockStatus === 'function' && node.agentId) {
+            const flStat = await Promise.resolve(getFlowlockStatus(node.agentId)).catch(() => null);
+            if (flStat?.locked && flStat.topicId && flStat.topicId !== node.topicId) {
+                const holder = (work.nodes || []).find((n) => n && n.topicId === flStat.topicId);
+                const holderLabel = holder ? `「${holder.code ? `${holder.code} ` : ''}${holder.name}」` : '其他话题';
+                throw new Error(`心流锁互斥：Agent「${node.agentName || node.agentId}」当前正被${holderLabel}的心流锁占用，请先停止该心流锁再运行其他节点`);
+            }
+        }
+
         if (respectConcurrency && node.status !== 'running') {
             const maxConcurrent = Math.max(1, Number(work.settings?.maxConcurrentNodes) || 3);
             const runningOthers = work.nodes.filter((item) => item && item.id !== node.id && item.status === 'running');
@@ -1751,6 +1762,11 @@ function createNodeRunner({
             },
         });
         void persistStatus(entry, { status: 'running', lastError: null }).then((updated) => {
+            if (updated?.node?.flowlock?.enabled === true && updated.node.nodeType !== 'external') {
+                void armNodeFlowlockRequest(updated.node, messageId || '').catch((err) => {
+                    logger.warn?.('[BlueprintRunner] onRequestStart 挂接单路 Flowlock 失败:', err?.message || err);
+                });
+            }
             emitEvent({
                 type: 'node-status',
                 workId: entry.workId,
@@ -2604,7 +2620,12 @@ function createNodeRunner({
 
         const persistedNode = work?.nodes?.find((n) => n && n.id === entry.nodeId);
         if (persistedNode && persistedNode.nodeType !== 'external' && persistedNode.flowlock?.enabled && typeof onTriggerFlowlock === 'function') {
-            void Promise.resolve(onTriggerFlowlock(entry.agentId, scope.topicId)).catch(() => {});
+            void Promise.resolve(onTriggerFlowlock(entry.agentId, scope.topicId, {
+                heartbeatSeconds: persistedNode.flowlock.heartbeatSeconds || 10,
+                prompt: persistedNode.flowlock.prompt || '',
+                startImmediately: true,
+                idleOnly: true,
+            })).catch(() => {});
         }
     }
 
@@ -3761,6 +3782,18 @@ function createNodeRunner({
         syncWork(res.state);
         const work = res.state;
         const node = res.node;
+        let forgeAcceptance = { ok: true, skipped: true };
+        if (node?.forgeProjectId && typeof worktreeManager.acceptNodeForgeProject === 'function') {
+            const wsSvc = typeof getWorkspaceService === 'function' ? getWorkspaceService() : null;
+            forgeAcceptance = await worktreeManager.acceptNodeForgeProject({
+                forgeProjectId: node.forgeProjectId,
+                signature: node.agentName || node.agentId || 'Blueprint',
+                workspaceService: wsSvc,
+            }).catch((err) => ({ ok: false, forgeProjectId: node.forgeProjectId, reason: err?.message || String(err) }));
+            if (!forgeAcceptance.ok) {
+                logger.warn?.('[BlueprintRunner] 节点完成时自动验收 V 工程未成功:', forgeAcceptance.reason);
+            }
+        }
         emitEvent({
             type: 'node-status',
             workId: work.id,
@@ -3770,7 +3803,7 @@ function createNodeRunner({
             state: work,
         });
         await postCompletionReceipt(work, node);
-        return res;
+        return { ...res, forgeAcceptance };
     }
 
     /** 重新打开已完成节点。 */

@@ -49,6 +49,8 @@ module.exports = {
         blueprintListWorkspaceFiles: invoke('blueprint:workspace-files-list', 'payload').roles('utility'),
         blueprintReadWorkspaceFile: invoke('blueprint:workspace-file-read', 'payload').roles('utility'),
         blueprintRevealWorkspaceFile: invoke('blueprint:workspace-reveal-file', 'payload').roles('utility'),
+        blueprintOpenWorkspaceFile: invoke('blueprint:workspace-open-file', 'payload').roles('utility'),
+        blueprintCopyWorkspaceImage: invoke('blueprint:workspace-copy-image', 'payload').roles('utility'),
         // 蓝图窗口用（S1.4）：节点间点对点纸条问答
         blueprintNoteSend: invoke('blueprint:note-send', 'payload').roles('utility'),
         // 蓝图窗口用（S1.5）：收件箱答复与关键制品审批门放行/驳回
@@ -97,8 +99,10 @@ module.exports = {
         onBlueprintMainBridgeCommand: on('blueprint:main-bridge-command').roles('chat'),
         // 路线 A 嵌入真身（main.html?embed=blueprint）：蓝图窗口同步矩形与话题、嵌入视图就绪与切话题
         blueprintEmbedSync: invoke('blueprint:embed-sync', 'payload').roles('utility'),
+        blueprintEmbedInsertText: invoke('blueprint:embed-insert-text', 'payload').roles('utility'),
         blueprintEmbedReady: invoke('blueprint:embed-ready').roles('chat'),
         onBlueprintEmbedSwitchTopic: on('blueprint:embed-switch-topic').roles('chat'),
         onBlueprintEmbedStreamEvent: on('blueprint:embed-stream-event').roles('chat'),
+        onBlueprintEmbedInsertText: on('blueprint:embed-insert-text').roles('chat'),
     },
 };

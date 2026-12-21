@@ -470,6 +470,84 @@ async function ensureNodeForgeProject({
     }
 }
 
+/** 节点完成时自动验收关联 V 工程（ProjectForge acceptProject），异常隔离不阻塞结项主流程。 */
+async function acceptNodeForgeProject({
+    forgeProjectId = '',
+    signature = 'Blueprint',
+    workspaceService = null,
+    forgeService = null,
+} = {}) {
+    const cleanId = typeof forgeProjectId === 'string' ? forgeProjectId.trim() : '';
+    if (!cleanId) return { ok: true, skipped: true, forgeProjectId: null, reason: '' };
+    const pf = forgeService || getDefaultForgeService();
+    if (!pf?.gui?.acceptProject && !pf?.processToolCall) {
+        return { ok: false, forgeProjectId: cleanId, reason: '本机 ProjectForge 服务不可用' };
+    }
+    try {
+        if (typeof pf.ensureRuntime === 'function') {
+            pf.ensureRuntime({
+                services: { workspaceService: workspaceService || undefined },
+                logger: console,
+            });
+        }
+        const sig = typeof signature === 'string' && signature.trim() ? signature.trim() : 'Blueprint';
+        if (typeof pf.gui?.acceptProject === 'function') {
+            await pf.gui.acceptProject(cleanId, sig);
+        } else {
+            await pf.processToolCall({ command: 'AcceptProject', projectId: cleanId, signature: sig }, { maid: sig });
+        }
+        return { ok: true, skipped: false, forgeProjectId: cleanId, reason: '' };
+    } catch (error) {
+        return {
+            ok: false,
+            skipped: false,
+            forgeProjectId: cleanId,
+            reason: `V 工程验收失败：${error?.message || error}`,
+        };
+    }
+}
+
+/** 删除节点时同步删除其独占的 V 工程（ProjectForge deleteProject），异常隔离不阻塞删节点。 */
+async function deleteNodeForgeProject({
+    forgeProjectId = '',
+    maid = 'Blueprint',
+    workspaceService = null,
+    forgeService = null,
+} = {}) {
+    const cleanId = typeof forgeProjectId === 'string' ? forgeProjectId.trim() : '';
+    if (!cleanId) return { ok: true, skipped: true, forgeProjectId: null, reason: '' };
+    const pf = forgeService || getDefaultForgeService();
+    if (!pf?.gui?.deleteProject && !pf?.processToolCall) {
+        return { ok: false, forgeProjectId: cleanId, reason: '本机 ProjectForge 服务不可用' };
+    }
+    try {
+        if (typeof pf.ensureRuntime === 'function') {
+            pf.ensureRuntime({
+                services: { workspaceService: workspaceService || undefined },
+                logger: console,
+            });
+        }
+        const cleanMaid = typeof maid === 'string' && maid.trim() ? maid.trim() : 'Blueprint';
+        if (typeof pf.gui?.deleteProject === 'function') {
+            await pf.gui.deleteProject(cleanId, cleanMaid);
+        } else {
+            await pf.processToolCall({ command: 'DeleteProject', projectId: cleanId }, { maid: cleanMaid });
+        }
+        return { ok: true, skipped: false, forgeProjectId: cleanId, reason: '' };
+    } catch (error) {
+        const msg = String(error?.message || error);
+        if (/not found|不存在|未找到/i.test(msg)) {
+            return { ok: true, alreadyGone: true, forgeProjectId: cleanId, reason: '' };
+        }
+        return {
+            ok: false,
+            skipped: false,
+            forgeProjectId: cleanId,
+            reason: `删除 V 工程失败：${msg}`,
+        };
+    }
+}
+
 /**
  * 为节点执行 S2.3 隔离判定与按需落盘（git worktree + ProjectForge projectId）。
  * 始终保持幂等；非编码节点不会产生任何副作用或多余目录。
@@ -542,5 +620,7 @@ module.exports = {
     mergeNodeWorktree,
     removeNodeWorktree,
     ensureNodeForgeProject,
+    acceptNodeForgeProject,
+    deleteNodeForgeProject,
     provisionNodeIsolation,
 };

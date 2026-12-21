@@ -206,6 +206,19 @@ export function install(context = {}) {
                         } catch (error) {
                             console.warn('[BlueprintEmbed] projectStreamTerminal failed:', error?.message || error);
                         }
+                        try {
+                            if (typeof messageRenderer.finalizeStreamingMessage === 'function') {
+                                await messageRenderer.finalizeStreamingMessage(messageId, finishReason);
+                            } else {
+                                messageRenderer.discardStreamingMessage?.(messageId);
+                            }
+                        } catch { /* ignore */ }
+                        if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+                            const bubble = document.querySelector(`.message-item[data-message-id="${messageId}"]`);
+                            if (bubble) {
+                                bubble.classList.remove('streaming', 'thinking', 'is-streaming', 'is-thinking');
+                            }
+                        }
                         mirroredIds.delete(messageId);
                         window.updateSendButtonState?.();
                         sweepZombieStreamBubble(messageId, epoch);
@@ -231,6 +244,16 @@ export function install(context = {}) {
                 };
                 chatAPI.onBlueprintEmbedStreamEvent((payload) => { enqueueMirroredStream(payload); });
             }
+            chatAPI.onBlueprintEmbedInsertText?.(({ text } = {}) => {
+                if (typeof text !== 'string' || !text) return;
+                const input = document.getElementById('messageInput');
+                if (!input) return;
+                const cur = input.value || '';
+                const needsSpace = cur.length > 0 && !/\s$/.test(cur) && !/^\s/.test(text);
+                input.value = `${cur}${needsSpace ? ' ' : ''}${text}`;
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+                input.focus();
+            });
             chatAPI.blueprintEmbedReady?.().catch?.(() => {});
         }
         return;
@@ -336,6 +359,31 @@ export function install(context = {}) {
                         locked: Boolean(agentId && mgr?.isAgentLocked?.(agentId)),
                         topicId: (agentId && mgr?.getLockedTopicId?.(agentId)) || null,
                     };
+                } else if (action === 'flowlock-start') {
+                    const mgr = window.flowlockManager;
+                    const agentId = payload?.agentId;
+                    const topicId = payload?.topicId;
+                    if (!mgr?.start || !agentId || !topicId) {
+                        data = { started: false, message: '主窗口 flowlockManager 未就绪', locked: false, topicId: null };
+                    } else {
+                        const alreadySame = mgr.isAgentLocked?.(agentId) && mgr.getLockedTopicId?.(agentId) === topicId;
+                        if (alreadySame) {
+                            data = { started: true, alreadyActive: true, locked: true, topicId };
+                        } else {
+                            const res = await mgr.start(agentId, topicId, {
+                                startImmediately: Boolean(payload?.startImmediately),
+                                delaySeconds: Number(payload?.heartbeatSeconds) || 10,
+                                prompt: typeof payload?.prompt === 'string' && payload.prompt.trim() ? payload.prompt.trim() : null,
+                                idleOnly: Boolean(payload?.idleOnly),
+                            });
+                            data = {
+                                started: Boolean(res?.success),
+                                message: res?.message || '',
+                                locked: Boolean(mgr.isAgentLocked?.(agentId)),
+                                topicId: mgr.getLockedTopicId?.(agentId) || null,
+                            };
+                        }
+                    }
                 } else if (action === 'flowlock-recover') {
                     await window.flowlockManager?.recoverPendingRequests?.();
                     data = { recovered: true };

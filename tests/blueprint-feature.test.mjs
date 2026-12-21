@@ -727,7 +727,7 @@ test('S3.3 重启恢复与单路 Flowlock：preload/index 通道注册、工作�
     assert.match(indexSrc, /handleChannel\(WORK_GET_ACTIVE,[\s\S]*?recoverAfterOpen\(state\)/, 'WORK_GET_ACTIVE 后应执行一次性重启恢复');
     assert.match(indexSrc, /keepExternalAliveOnExit: payload\.keepExternalAliveOnExit/, 'WORK_SETTINGS 应透传 keepExternalAliveOnExit');
     assert.match(indexSrc, /clear\(\{ keepDetachedJobs: Boolean\(latestWorkSettings\?\.keepExternalAliveOnExit\) \}\)/, 'dispose 应按设置决定是否保留 detached 任务');
-    assert.match(indexSrc, /onTriggerFlowlock: \(agentId, topicId\) => triggerMainFlowlock\('flowlock-recover'/);
+    assert.match(indexSrc, /onTriggerFlowlock: \(agentId, topicId, opts = \{\}\) => triggerMainFlowlock\('flowlock-start'/);
     assert.match(indexSrc, /onStopFlowlock: \(agentId, topicId\) => triggerMainFlowlock\('flowlock-stop', \{ agentId, topicId \}\)/);
 
     const mainRendererSrc = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'index.js'), 'utf8');
@@ -1588,4 +1588,67 @@ test('审批审计增强：收件箱审批/验收卡片支持预览完整文件�
     assert.match(windowJs, /预览完整文件/);
     assert.match(windowJs, /查看节点对话/);
     assert.match(windowJs, /data-proposal-id/);
+});
+
+test('节点与 V 工程生命周期联动：删节点清理独占 V 工程、节点完成自动验收 V 工程', () => {
+    const indexSrc = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'index.js'), 'utf8');
+    const delBlock = indexSrc.slice(indexSrc.indexOf('handleChannel(NODE_DELETE,'), indexSrc.indexOf('handleChannel(NODE_MOVE,'));
+    assert.match(delBlock, /deleteNodeForgeProject/, 'NODE_DELETE 应清理被删节点独占的 V 工程');
+
+    const runnerSrc = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'nodeRunner.js'), 'utf8');
+    const completeBlock = runnerSrc.slice(runnerSrc.indexOf('async function completeNode('), runnerSrc.indexOf('async function reopenNode('));
+    assert.match(completeBlock, /acceptNodeForgeProject/, 'completeNode 应自动验收关联 V 工程');
+});
+
+test('Markdown 预览窗按需加载 marked/DOMPurify/hljs 并渲染 GFM 富文本排版', () => {
+    const windowJs = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'window.js'), 'utf8');
+    const previewBlock = windowJs.slice(windowJs.indexOf('async function openWorkspaceFilePreview('), windowJs.indexOf('async function quickRegisterWorkspaceFileAsArtifact('));
+    assert.match(previewBlock, /ensureBlueprintChatAssets/, '预览 Markdown/代码前应按需加载 marked/DOMPurify/hljs');
+    assert.match(previewBlock, /gfm:\s*true/, 'Markdown 渲染应开启 GFM 表格与扩展语法');
+
+    const css = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'blueprint.css'), 'utf8');
+    assert.match(css, /\.bp-preview-markdown table/);
+    assert.match(css, /\.bp-preview-markdown blockquote/);
+});
+
+test('图片预览交互增强：支持放大看图灯箱、右键菜单、复制图片与系统打开', () => {
+    assert.ok(preloadApi.api.blueprintCopyWorkspaceImage, 'preloadApi 应暴露 blueprintCopyWorkspaceImage');
+    assert.ok(preloadApi.api.blueprintOpenWorkspaceFile, 'preloadApi 应暴露 blueprintOpenWorkspaceFile');
+    const windowJs = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'window.js'), 'utf8');
+    assert.match(windowJs, /function openImageLightbox\(/);
+    assert.match(windowJs, /function showImageContextMenu\(/);
+    assert.match(windowJs, /blueprintCopyWorkspaceImage/);
+});
+
+test('引用文件到嵌入聊天输入框：quotePathToChat 转发 blueprintEmbedInsertText 到嵌入视图 #messageInput', () => {
+    assert.ok(preloadApi.api.blueprintEmbedInsertText, 'preloadApi 应暴露 blueprintEmbedInsertText');
+    assert.ok(preloadApi.api.onBlueprintEmbedInsertText, 'preloadApi 应暴露 onBlueprintEmbedInsertText');
+    const windowJs = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'window.js'), 'utf8');
+    assert.match(windowJs, /blueprintEmbedInsertText/);
+    const rendererIdx = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'index.js'), 'utf8');
+    assert.match(rendererIdx, /onBlueprintEmbedInsertText/);
+    assert.match(rendererIdx, /messageInput/);
+});
+
+test('抽屉顶栏防挤压与 Flowlock 全链路挂接：onRequestStart 与 NODE_FLOWLOCK 均触发挂接与恢复', () => {
+    const css = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'blueprint.css'), 'utf8');
+    const headBlock = css.slice(css.indexOf('.bp-drawer-head {'), css.indexOf('.bp-drawer-kicker {'));
+    assert.match(headBlock, /flex-wrap:\s*wrap/);
+    assert.match(headBlock, /flex:\s*1 1 200px/);
+
+    const runnerSrc = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'nodeRunner.js'), 'utf8');
+    const startBlock = runnerSrc.slice(runnerSrc.indexOf('function onRequestStart('), runnerSrc.indexOf('function onStreamPayload('));
+    assert.match(startBlock, /armNodeFlowlockRequest/, '嵌入聊天框直发消息触发 onRequestStart 时也应自动挂接 Flowlock');
+
+    const indexSrc = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'index.js'), 'utf8');
+    const flBlock = indexSrc.slice(indexSrc.indexOf('handleChannel(NODE_FLOWLOCK,'), indexSrc.indexOf('handleChannel(FLOWLOCK_STATUS,'));
+    assert.match(flBlock, /flowlock-start/, '开启节点蓝锁时应直接通过 flowlock-start 在主窗口启动原生心流会话');
+    assert.match(flBlock, /startImmediately:\s*false/, '点亮蓝锁时不应在用户未输入时擅自开跑');
+
+    const rendererIdx = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'index.js'), 'utf8');
+    assert.match(rendererIdx, /action === 'flowlock-start'/, '主窗口桥接应实现 flowlock-start 直接调用 flowlockManager.start');
+    assert.match(runnerSrc, /心流锁互斥/, '同 Agent 已被其他话题心流锁占用时应拦截其他节点抢占运行');
+
+    const html = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'window.html'), 'utf8');
+    assert.match(html, /id="bp-drawer-flowlock-pill"/, '抽屉顶栏应展示心流锁状态说明徽章');
 });

@@ -2,6 +2,7 @@
 import {
     createBlueprintChatHost,
     createBlueprintAttachmentController,
+    ensureBlueprintChatAssets,
     resolveWorkspaceRelPathFromLink,
     classifyBlueprintMessage,
 } from './vcpChatHost.mjs';
@@ -100,6 +101,33 @@ async function refreshFlowlockRuntime(force = false) {
     }
 }
 
+function syncDrawerFlowlockPill(node) {
+    const pill = $('bp-drawer-flowlock-pill');
+    if (!pill) return;
+    if (!node || node.nodeType === 'external' || !node.flowlock?.enabled) {
+        pill.hidden = true;
+        pill.textContent = '';
+        delete pill.dataset.lock;
+        return;
+    }
+    const state = flowlockLockState(node);
+    const hb = node.flowlock?.heartbeatSeconds || 10;
+    pill.hidden = false;
+    pill.dataset.lock = state;
+    if (state === 'active') {
+        pill.textContent = node.status === 'running'
+            ? `🔒 心流锁运行中（${hb}s）`
+            : `🔒 心流锁已激活 · 发消息后自动续跑（${hb}s）`;
+        pill.title = '主窗口已锁定该 Agent：发消息或点「开始」完成本轮后将自动续跑；点击可关闭心流锁';
+    } else if (state === 'busy') {
+        pill.textContent = '🔒 心流锁等待中（已被其他话题占用）';
+        pill.title = '该 Agent 正被其他话题的心流锁占用，空闲后自动接管；点击可关闭';
+    } else {
+        pill.textContent = `🔒 心流锁已开启 · 待命（${hb}s）`;
+        pill.title = '心流锁已开启待命：发消息或点「开始」后自动接续；点击可关闭';
+    }
+}
+
 function applyFlowlockRuntimeToDom() {
     document.querySelectorAll('.bp-card-lock[data-node-id]').forEach((btn) => {
         const node = (activeWork?.nodes || []).find((n) => n && n.id === btn.dataset.nodeId);
@@ -110,6 +138,8 @@ function applyFlowlockRuntimeToDom() {
         btn.setAttribute('aria-label', state === 'off' ? '开启心流锁' : '心流锁');
         btn.innerHTML = lockIconSvg(flowlockLockIsClosed(state));
     });
+    const curNode = (activeWork?.nodes || []).find((n) => n && n.id === selectedNodeId);
+    syncDrawerFlowlockPill(curNode);
 }
 
 // N13：节点卡片与信息面板共用的心流锁开关；同 Agent 冲突时询问是否接管（关闭旧路并停止其会话）。
@@ -152,12 +182,23 @@ async function toggleNodeFlowlock(node, { enabled, heartbeatSeconds, prompt } = 
         setFeedback($('bp-studio-feedback'), res?.message || '更新心流锁失败', 'error');
         return null;
     }
+    if (res.flowlockRuntime && typeof res.flowlockRuntime.locked === 'boolean') {
+        flowlockRuntime.set(node.agentId, {
+            locked: Boolean(res.flowlockRuntime.locked),
+            topicId: res.flowlockRuntime.topicId || '',
+            at: Date.now(),
+        });
+    }
     activeWork = res.data;
     renderActiveWork(activeWork);
     void refreshFlowlockRuntime(true);
     if (nextEnabled && res.takeoverFrom) {
         const from = res.takeoverFrom;
         setFeedback($('bp-studio-feedback'), `已接管心流锁：节点「${from.code ? `${from.code} ` : ''}${from.name}」已关闭`, 'ok');
+    } else if (nextEnabled && res.flowlockRuntime?.started) {
+        setFeedback($('bp-studio-feedback'), '心流锁已开启并锁定该 Agent（待命中：发消息或点「开始」后自动续跑）', 'ok');
+    } else if (nextEnabled && res.flowlockRuntime && res.flowlockRuntime.started === false && res.flowlockRuntime.message) {
+        setFeedback($('bp-studio-feedback'), `心流锁已登记，但主窗口未启动：${res.flowlockRuntime.message}`, 'error');
     } else {
         setFeedback($('bp-studio-feedback'), nextEnabled ? '已开启心流锁：终稿落盘后自动续跑' : '已关闭心流锁', 'ok');
     }
@@ -2128,6 +2169,7 @@ function syncDrawerHeader(node, idx = 0) {
     const statusChip = $('bp-drawer-status');
     statusChip.textContent = formatStatus(node.status);
     statusChip.dataset.status = node.status || 'idle';
+    syncDrawerFlowlockPill(node);
     $('bp-drawer-name').textContent = node.name;
     const isExternal = node.nodeType === 'external';
     const agentObj = cachedAgents.find((a) => a.id === node.agentId);
@@ -3446,6 +3488,20 @@ async function loadWorkspaceFiles({ force = false } = {}) {
 
 function quotePathToChat(relPath) {
     if (!relPath) return;
+    drawerCollapsed = false;
+    syncRailCollapseUI();
+    setDrawerTab('chat');
+    const curNode = activeWork?.nodes?.find((n) => n.id === selectedNodeId);
+    if (isUsingEmbeddedChatView(curNode) && typeof api?.blueprintEmbedInsertText === 'function') {
+        void api.blueprintEmbedInsertText({ text: `@${relPath} ` }).then((res) => {
+            if (res?.success) {
+                setFeedback($('bp-studio-feedback'), `已把文件 ${relPath} 引用到当前对话输入框`, 'ok');
+            } else {
+                setFeedback($('bp-studio-feedback'), res?.message || '嵌入输入框尚未就绪', 'error');
+            }
+        });
+        return;
+    }
     const input = $('bp-node-prompt');
     const prefix = input?.value && !input.value.endsWith(' ') && !input.value.endsWith('\n') ? ' ' : '';
     if (input) {
@@ -3453,9 +3509,6 @@ function quotePathToChat(relPath) {
         input.style.height = 'auto';
         input.style.height = `${Math.min(150, input.scrollHeight)}px`;
     }
-    drawerCollapsed = false;
-    syncRailCollapseUI();
-    setDrawerTab('chat');
     input?.focus();
     setFeedback($('bp-studio-feedback'), `已把文件 ${relPath} 引用到当前对话输入框`, 'ok');
 }
@@ -3478,6 +3531,183 @@ function closeFilePreviewPane() {
         pane.hidden = true;
         pane.classList.remove('is-expanded');
     }
+}
+
+let activeImageContextMenu = null;
+function closeImageContextMenu() {
+    if (activeImageContextMenu) {
+        activeImageContextMenu.remove();
+        activeImageContextMenu = null;
+    }
+}
+
+function showImageContextMenu({ x = 0, y = 0, relPath = '', onZoom, onCopyImage, onOpenSystem, onReveal } = {}) {
+    closeImageContextMenu();
+    const menu = document.createElement('div');
+    menu.className = 'bp-img-context-menu';
+    const items = [
+        ...(onZoom ? [{ label: '放大看图', action: onZoom }] : []),
+        { label: '复制图片', action: onCopyImage },
+        {
+            label: '复制相对路径',
+            action: () => {
+                if (!relPath) return;
+                navigator.clipboard?.writeText?.(relPath).catch(() => {});
+                setFeedback($('bp-studio-feedback'), `已复制路径：${relPath}`, 'ok');
+            },
+        },
+        { label: '系统默认程序打开', action: onOpenSystem },
+        { label: '在资源管理器中定位', action: onReveal },
+    ];
+    for (const entry of items) {
+        if (!entry.action) continue;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'bp-img-context-item';
+        btn.textContent = entry.label;
+        btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            closeImageContextMenu();
+            void entry.action();
+        });
+        menu.appendChild(btn);
+    }
+    document.body.appendChild(menu);
+    const rect = menu.getBoundingClientRect();
+    const clampedX = Math.max(8, Math.min(x, window.innerWidth - rect.width - 8));
+    const clampedY = Math.max(8, Math.min(y, window.innerHeight - rect.height - 8));
+    menu.style.left = `${clampedX}px`;
+    menu.style.top = `${clampedY}px`;
+    activeImageContextMenu = menu;
+
+    const dismiss = () => {
+        closeImageContextMenu();
+        document.removeEventListener('pointerdown', onDocPointerDown, true);
+        document.removeEventListener('keydown', onKeyDown, true);
+    };
+    const onDocPointerDown = (e) => {
+        if (!menu.contains(e.target)) dismiss();
+    };
+    const onKeyDown = (e) => {
+        if (e.key === 'Escape') dismiss();
+    };
+    document.addEventListener('pointerdown', onDocPointerDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
+}
+
+function openImageLightbox({ fileUrl, name, relPath, onCopyImage, onOpenSystem, onReveal } = {}) {
+    document.getElementById('bp-image-lightbox')?.remove();
+    const overlay = document.createElement('div');
+    overlay.id = 'bp-image-lightbox';
+    overlay.className = 'bp-img-lightbox';
+    overlay.innerHTML = `
+        <div class="bp-img-lightbox-bar">
+            <span class="bp-img-lightbox-title"></span>
+            <div class="bp-img-lightbox-actions">
+                <button type="button" class="bp-cmd-btn bp-mini-link" data-act="zoom-out">缩小</button>
+                <span class="bp-img-lightbox-scale bp-mono">100%</span>
+                <button type="button" class="bp-cmd-btn bp-mini-link" data-act="zoom-in">放大</button>
+                <button type="button" class="bp-cmd-btn bp-mini-link" data-act="zoom-reset">1:1</button>
+                <button type="button" class="bp-cmd-btn bp-mini-link" data-act="copy">复制图片</button>
+                <button type="button" class="bp-cmd-btn bp-mini-link" data-act="open">系统打开</button>
+                <button type="button" class="bp-cmd-btn bp-mini-link" data-act="reveal">定位文件</button>
+                <button type="button" class="bp-cmd-btn" data-act="close">关闭</button>
+            </div>
+        </div>
+        <div class="bp-img-lightbox-stage">
+            <img class="bp-img-lightbox-img" alt="">
+        </div>
+    `;
+    overlay.querySelector('.bp-img-lightbox-title').textContent = relPath || name || '图片预览';
+    const stage = overlay.querySelector('.bp-img-lightbox-stage');
+    const img = overlay.querySelector('.bp-img-lightbox-img');
+    const scaleEl = overlay.querySelector('.bp-img-lightbox-scale');
+    img.src = fileUrl || '';
+    img.alt = name || '';
+
+    let scale = 1;
+    let panX = 0;
+    let panY = 0;
+    const applyTransform = () => {
+        img.style.transform = `translate(${panX}px, ${panY}px) scale(${scale})`;
+        if (scaleEl) scaleEl.textContent = `${Math.round(scale * 100)}%`;
+    };
+    const close = () => {
+        document.removeEventListener('keydown', onKeyDown);
+        overlay.remove();
+    };
+    const onKeyDown = (e) => {
+        if (e.key === 'Escape') close();
+    };
+    document.addEventListener('keydown', onKeyDown);
+
+    overlay.querySelector('[data-act="zoom-out"]')?.addEventListener('click', () => {
+        scale = Math.max(0.2, Number((scale - 0.25).toFixed(2)));
+        applyTransform();
+    });
+    overlay.querySelector('[data-act="zoom-in"]')?.addEventListener('click', () => {
+        scale = Math.min(5, Number((scale + 0.25).toFixed(2)));
+        applyTransform();
+    });
+    overlay.querySelector('[data-act="zoom-reset"]')?.addEventListener('click', () => {
+        scale = 1; panX = 0; panY = 0;
+        applyTransform();
+    });
+    overlay.querySelector('[data-act="copy"]')?.addEventListener('click', () => void onCopyImage?.());
+    overlay.querySelector('[data-act="open"]')?.addEventListener('click', () => void onOpenSystem?.());
+    overlay.querySelector('[data-act="reveal"]')?.addEventListener('click', () => void onReveal?.());
+    overlay.querySelector('[data-act="close"]')?.addEventListener('click', close);
+
+    stage.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        const step = e.deltaY < 0 ? 0.15 : -0.15;
+        scale = Math.max(0.2, Math.min(5, Number((scale + step).toFixed(2))));
+        applyTransform();
+    }, { passive: false });
+
+    let dragging = false;
+    let moved = false;
+    let startX = 0;
+    let startY = 0;
+    let basePanX = 0;
+    let basePanY = 0;
+    stage.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        dragging = true;
+        moved = false;
+        startX = e.clientX;
+        startY = e.clientY;
+        basePanX = panX;
+        basePanY = panY;
+    });
+    stage.addEventListener('pointermove', (e) => {
+        if (!dragging) return;
+        const dx = e.clientX - startX;
+        const dy = e.clientY - startY;
+        if (Math.abs(dx) > 3 || Math.abs(dy) > 3) moved = true;
+        if (moved) {
+            panX = basePanX + dx;
+            panY = basePanY + dy;
+            applyTransform();
+        }
+    });
+    stage.addEventListener('pointerup', (e) => {
+        dragging = false;
+        if (!moved && e.target === stage) close();
+    });
+    img.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        showImageContextMenu({
+            x: e.clientX,
+            y: e.clientY,
+            relPath,
+            onCopyImage,
+            onOpenSystem,
+            onReveal,
+        });
+    });
+
+    document.body.appendChild(overlay);
 }
 
 async function openWorkspaceFilePreview(relPath, artifact = null) {
@@ -3510,11 +3740,88 @@ async function openWorkspaceFilePreview(relPath, artifact = null) {
     body.innerHTML = '';
 
     if (data.category === 'image') {
+        const copyImageAction = async () => {
+            if (!activeWork?.workspace?.path) return;
+            const copyRes = await api?.blueprintCopyWorkspaceImage?.({
+                workspacePath: activeWork.workspace.path,
+                relPath: data.relPath,
+            });
+            if (copyRes?.success) {
+                setFeedback($('bp-studio-feedback'), `已复制图片到剪贴板：${data.name}`, 'ok');
+            } else {
+                setFeedback($('bp-studio-feedback'), copyRes?.message || '复制图片失败', 'error');
+            }
+        };
+        const openSystemAction = async () => {
+            if (!activeWork?.workspace?.path) return;
+            const openRes = await api?.blueprintOpenWorkspaceFile?.({
+                workspacePath: activeWork.workspace.path,
+                relPath: data.relPath,
+            });
+            if (!openRes?.success) {
+                setFeedback($('bp-studio-feedback'), openRes?.message || '打开图片失败', 'error');
+            }
+        };
+        const revealAction = () => {
+            if (!activeWork?.workspace?.path) return;
+            void api?.blueprintRevealWorkspaceFile?.({
+                workspacePath: activeWork.workspace.path,
+                relPath: data.relPath,
+            });
+        };
+
+        const toolbar = document.createElement('div');
+        toolbar.className = 'bp-preview-image-actions';
+        const zoomBtn = document.createElement('button');
+        zoomBtn.type = 'button';
+        zoomBtn.className = 'bp-cmd-btn bp-mini-link';
+        zoomBtn.textContent = '放大看图';
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'bp-cmd-btn bp-mini-link';
+        copyBtn.textContent = '复制图片';
+        const openBtn = document.createElement('button');
+        openBtn.type = 'button';
+        openBtn.className = 'bp-cmd-btn bp-mini-link';
+        openBtn.textContent = '系统打开';
+        toolbar.append(zoomBtn, copyBtn, openBtn);
+        body.appendChild(toolbar);
+
         const wrap = document.createElement('div');
         wrap.className = 'bp-preview-image-wrap';
         const img = document.createElement('img');
         img.src = data.fileUrl;
         img.alt = data.name;
+        img.title = '点击放大查看，右键可复制图片或打开';
+        img.className = 'bp-preview-image-clickable';
+
+        const openLightbox = () => openImageLightbox({
+            fileUrl: data.fileUrl,
+            name: data.name,
+            relPath: data.relPath,
+            onCopyImage: copyImageAction,
+            onOpenSystem: openSystemAction,
+            onReveal: revealAction,
+        });
+        const onContextMenu = (event) => {
+            event.preventDefault();
+            showImageContextMenu({
+                x: event.clientX,
+                y: event.clientY,
+                relPath: data.relPath,
+                onZoom: openLightbox,
+                onCopyImage: copyImageAction,
+                onOpenSystem: openSystemAction,
+                onReveal: revealAction,
+            });
+        };
+
+        zoomBtn.addEventListener('click', openLightbox);
+        copyBtn.addEventListener('click', () => void copyImageAction());
+        openBtn.addEventListener('click', () => void openSystemAction());
+        img.addEventListener('click', openLightbox);
+        img.addEventListener('contextmenu', onContextMenu);
+
         wrap.appendChild(img);
         body.appendChild(wrap);
         return;
@@ -3544,10 +3851,36 @@ async function openWorkspaceFilePreview(relPath, artifact = null) {
             body.appendChild(note);
         }
         const ext = String(data.ext || '').toUpperCase();
-        if ((ext === 'MD' || ext === 'MARKDOWN') && globalThis.marked?.parse && globalThis.DOMPurify?.sanitize) {
+        const isMarkdown = ext === 'MD' || ext === 'MARKDOWN';
+        if (isMarkdown || (!globalThis.hljs && (data.textContent || '').length < 120000)) {
+            await ensureBlueprintChatAssets({ doc: document }).catch(() => {});
+            if (activePreviewRelPath !== relPath) return;
+        }
+        if (isMarkdown && globalThis.marked?.parse && globalThis.DOMPurify?.sanitize) {
             const md = document.createElement('div');
             md.className = 'bp-preview-markdown';
-            md.innerHTML = globalThis.DOMPurify.sanitize(globalThis.marked.parse(data.textContent || ''));
+            const rawHtml = globalThis.marked.parse(data.textContent || '', { gfm: true, breaks: true });
+            md.innerHTML = globalThis.DOMPurify.sanitize(rawHtml);
+            if (globalThis.hljs?.highlightElement) {
+                md.querySelectorAll('pre code').forEach((block) => {
+                    try { globalThis.hljs.highlightElement(block); } catch { /* ignore */ }
+                });
+            }
+            md.addEventListener('click', (event) => {
+                const anchor = event.target?.closest?.('a[href]');
+                if (!anchor) return;
+                const href = anchor.getAttribute('href') || '';
+                if (!href) return;
+                event.preventDefault();
+                if (/^https?:\/\//i.test(href)) {
+                    void api?.blueprintOpenExternalUrl?.({ url: href });
+                    return;
+                }
+                const targetRel = resolveWorkspaceRelPathFromLink(href, activeWork?.workspace?.path || '', relPath);
+                if (targetRel) {
+                    void openWorkspaceFilePreview(targetRel);
+                }
+            });
             body.appendChild(md);
             return;
         }
@@ -5367,6 +5700,12 @@ function wireActions() {
 
     $('bp-close-drawer')?.addEventListener('click', () => {
         setDrawerCollapsed(true);
+    });
+    $('bp-drawer-flowlock-pill')?.addEventListener('click', () => {
+        const curNode = activeWork?.nodes?.find((n) => n && n.id === selectedNodeId);
+        if (curNode && curNode.flowlock?.enabled) {
+            void toggleNodeFlowlock(curNode, { enabled: false });
+        }
     });
 
     $('bp-refresh-history')?.addEventListener('click', () => void openNodeDrawer({ forceReload: true }));

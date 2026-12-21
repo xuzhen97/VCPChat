@@ -832,7 +832,7 @@ async function listWorkspaceFiles({ workspacePath, maxFiles = 400, maxDepth = 6 
                 isImage: meta.isImage,
                 size: stat.size,
                 mtimeMs: stat.mtimeMs,
-                fileUrl: pathToFileURL(absPath).href,
+                fileUrl: buildCacheBustedFileUrl(absPath, stat),
                 textPreview,
             });
         }));
@@ -854,6 +854,13 @@ async function listWorkspaceFiles({ workspacePath, maxFiles = 400, maxDepth = 6 
         files: trimmed,
         truncated: truncated || results.length > maxFiles,
     };
+}
+
+function buildCacheBustedFileUrl(absPath, stat) {
+    const base = pathToFileURL(absPath).href;
+    if (!stat) return base;
+    const ver = `${Math.trunc(stat.mtimeMs || 0)}-${Number(stat.size || 0)}`;
+    return `${base}?v=${ver}`;
 }
 
 /** 安全读取工作区内单个文件用于右侧可视化预览窗。 */
@@ -895,7 +902,7 @@ async function readWorkspaceFilePreview({ workspacePath, relPath, maxBytes = 256
         isImage: meta.isImage,
         size: stat.size,
         mtimeMs: stat.mtimeMs,
-        fileUrl: pathToFileURL(resolved.absPath).href,
+        fileUrl: buildCacheBustedFileUrl(resolved.absPath, stat),
         truncated,
         textContent,
     };
@@ -1458,9 +1465,16 @@ async function deleteNodeSubtree({
         throw new Error('N0 总控入口节点不可删除');
     }
     const removedSet = collectSubtreeIds(current.nodes, nodeId);
+    const removedNodes = current.nodes.filter((item) => item && removedSet.has(item.id));
     const remaining = current.nodes.filter((item) => !removedSet.has(item.id));
+    const remainingForgeSet = new Set(remaining.map((n) => n?.forgeProjectId).filter(Boolean));
+    const removedForgeSet = new Set(
+        removedNodes.map((n) => n?.forgeProjectId).filter((fid) => fid && !remainingForgeSet.has(fid)),
+    );
+    const nextForgeIds = (current.forgeProjectIds || []).filter((fid) => !removedForgeSet.has(fid));
     const saved = await writeWorkState(current.workspace.path, current.id, {
         ...current,
+        forgeProjectIds: nextForgeIds,
         nodes: remaining,
     });
     await recordRecentWork(appDataRoot, saved);

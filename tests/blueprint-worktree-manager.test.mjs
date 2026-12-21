@@ -285,3 +285,41 @@ test('Git 仓库中完成 worktree 幂等创建、改动查询、自动提交合
         await fs.rm(repoDir, { recursive: true, force: true });
     }
 });
+
+test('acceptNodeForgeProject 与 deleteNodeForgeProject 调用 ProjectForge gui 接口并安全处理缺省与已删除工程', async () => {
+    const { acceptNodeForgeProject, deleteNodeForgeProject } = require('../modules/blueprint/worktreeManager.js');
+    const calls = [];
+    const mockForge = {
+        ensureRuntime() {},
+        gui: {
+            async acceptProject(id, sig) {
+                calls.push({ op: 'accept', id, sig });
+            },
+            async deleteProject(id, maid) {
+                calls.push({ op: 'delete', id, maid });
+                if (id === 'pf_gone') throw new Error('Project not found');
+            },
+        },
+    };
+
+    const skipRes = await acceptNodeForgeProject({ forgeProjectId: '', forgeService: mockForge });
+    assert.equal(skipRes.ok, true);
+    assert.equal(skipRes.skipped, true);
+
+    const accRes = await acceptNodeForgeProject({ forgeProjectId: 'pf_1', signature: '银月', forgeService: mockForge });
+    assert.equal(accRes.ok, true);
+    assert.equal(accRes.skipped, false);
+
+    const delRes = await deleteNodeForgeProject({ forgeProjectId: 'pf_1', maid: '银月', forgeService: mockForge });
+    assert.equal(delRes.ok, true);
+
+    const goneRes = await deleteNodeForgeProject({ forgeProjectId: 'pf_gone', forgeService: mockForge });
+    assert.equal(goneRes.ok, true);
+    assert.equal(goneRes.alreadyGone, true);
+
+    assert.deepEqual(calls, [
+        { op: 'accept', id: 'pf_1', sig: '银月' },
+        { op: 'delete', id: 'pf_1', maid: '银月' },
+        { op: 'delete', id: 'pf_gone', maid: 'Blueprint' },
+    ]);
+});

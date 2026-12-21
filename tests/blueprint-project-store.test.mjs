@@ -736,7 +736,18 @@ test('工作区文件扫描与安全预览读取：过滤忽略目录、分类�
         const png = scan.files.find((f) => f.relPath === 'art/hero.png');
         assert.equal(png.category, 'image');
         assert.equal(png.isImage, true);
-        assert.match(png.fileUrl, /^file:\/\//);
+        assert.match(png.fileUrl, /^file:\/\/.*\?v=\d+-\d+$/);
+
+        const previewImg1 = await projectStore.readWorkspaceFilePreview({
+            workspacePath: wsPath,
+            relPath: 'art/hero.png',
+        });
+        await fs.writeFile(path.join(wsPath, 'art', 'hero.png'), Buffer.from([137, 80, 78, 71, 1, 2, 3, 4]));
+        const previewImg2 = await projectStore.readWorkspaceFilePreview({
+            workspacePath: wsPath,
+            relPath: 'art/hero.png',
+        });
+        assert.notEqual(previewImg1.fileUrl, previewImg2.fileUrl, '同路径图片覆盖后 fileUrl 应携带新版 mtime/size 防缓存');
 
         const preview = await projectStore.readWorkspaceFilePreview({
             workspacePath: wsPath,

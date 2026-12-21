@@ -1345,15 +1345,17 @@ body {
 
 .bp-drawer-head {
     display: flex;
+    flex-wrap: wrap;
     align-items: flex-start;
     justify-content: space-between;
-    gap: 10px;
-    padding: 12px 14px;
+    gap: 8px 12px;
+    padding: 10px 14px;
     background: var(--bp-header-tint);
     border-bottom: 1px solid var(--bp-line);
 }
 
 .bp-drawer-title-group {
+    flex: 1 1 200px;
     min-width: 0;
 }
 
@@ -1370,6 +1372,8 @@ body {
     margin: 0;
     font-size: 15px;
     font-weight: 700;
+    line-height: 1.3;
+    word-break: break-word;
 }
 
 .bp-drawer-sub {
@@ -1377,14 +1381,16 @@ body {
     font-size: 11px;
     color: var(--bp-ink-2);
     font-family: var(--bp-font-mono);
-    word-break: break-all;
+    word-break: break-word;
 }
 
 .bp-drawer-tools {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 4px;
-    flex-shrink: 0;
+    flex: 0 1 auto;
+    max-width: 100%;
 }
 
 .bp-drawer-contract {
@@ -3735,4 +3741,204 @@ body[data-bp-skin="paper"] .bp-chip-pack {
     -webkit-line-clamp: 4;
     -webkit-box-orient: vertical;
     overflow: hidden;
+}
+
+/* ---------- Markdown 预览排版增强（表格 / 引用 / 列表 / 行内代码 / 链接） ---------- */
+.bp-preview-markdown {
+    word-break: break-word;
+}
+.bp-preview-markdown h1,
+.bp-preview-markdown h2,
+.bp-preview-markdown h3,
+.bp-preview-markdown h4 {
+    color: var(--bp-ink);
+    font-weight: 700;
+    line-height: 1.35;
+}
+.bp-preview-markdown h1 { font-size: 18px; padding-bottom: 6px; border-bottom: 1px solid var(--bp-line); }
+.bp-preview-markdown h2 { font-size: 15px; padding-bottom: 4px; border-bottom: 1px dashed var(--bp-line); }
+.bp-preview-markdown h3 { font-size: 14px; }
+.bp-preview-markdown p { margin: 0.55em 0; }
+.bp-preview-markdown ul,
+.bp-preview-markdown ol {
+    margin: 0.5em 0;
+    padding-left: 1.5em;
+}
+.bp-preview-markdown li { margin: 0.25em 0; }
+.bp-preview-markdown blockquote {
+    margin: 0.7em 0;
+    padding: 6px 12px;
+    border-left: 3px solid var(--bp-accent, #38bdf8);
+    background: color-mix(in srgb, var(--bp-surface) 70%, transparent);
+    color: var(--bp-ink-dim, var(--bp-ink));
+}
+.bp-preview-markdown code {
+    font-family: var(--bp-font-mono);
+    font-size: 12px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--bp-surface);
+    border: 1px solid var(--bp-line);
+}
+.bp-preview-markdown pre code {
+    padding: 0;
+    border: none;
+    background: transparent;
+}
+.bp-preview-markdown table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 0.75em 0;
+    font-size: 12px;
+}
+.bp-preview-markdown th,
+.bp-preview-markdown td {
+    padding: 6px 8px;
+    border: 1px solid var(--bp-line);
+    text-align: left;
+    vertical-align: top;
+}
+.bp-preview-markdown th {
+    background: var(--bp-surface);
+    font-weight: 600;
+}
+.bp-preview-markdown hr {
+    border: none;
+    border-top: 1px solid var(--bp-line);
+    margin: 1em 0;
+}
+.bp-preview-markdown a {
+    color: var(--bp-accent, #38bdf8);
+    text-decoration: underline;
+    cursor: pointer;
+}
+.bp-preview-markdown img {
+    max-width: 100%;
+    height: auto;
+    border-radius: 4px;
+}
+
+/* ---------- 图片预览操作条、右键菜单与放大看图灯箱 ---------- */
+.bp-preview-image-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 8px;
+}
+.bp-preview-image-clickable {
+    cursor: zoom-in;
+    transition: opacity 0.15s ease;
+}
+.bp-preview-image-clickable:hover {
+    opacity: 0.94;
+}
+.bp-img-context-menu {
+    position: fixed;
+    z-index: 99999;
+    min-width: 164px;
+    padding: 4px;
+    border-radius: 8px;
+    border: 1px solid var(--bp-line);
+    background: var(--bp-panel, #111827);
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+.bp-img-context-item {
+    border: none;
+    background: transparent;
+    color: var(--bp-ink);
+    text-align: left;
+    font-size: 12px;
+    padding: 6px 10px;
+    border-radius: 5px;
+    cursor: pointer;
+}
+.bp-img-context-item:hover {
+    background: color-mix(in srgb, var(--bp-accent, #38bdf8) 18%, transparent);
+}
+.bp-img-lightbox {
+    position: fixed;
+    inset: 0;
+    z-index: 99990;
+    background: rgba(8, 12, 20, 0.88);
+    backdrop-filter: blur(4px);
+    display: flex;
+    flex-direction: column;
+}
+.bp-img-lightbox-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 16px;
+    background: var(--bp-panel, #111827);
+    border-bottom: 1px solid var(--bp-line);
+    color: var(--bp-ink);
+    font-size: 12px;
+}
+.bp-img-lightbox-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--bp-font-mono);
+}
+.bp-img-lightbox-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 0 0 auto;
+}
+.bp-img-lightbox-stage {
+    flex: 1;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: grab;
+}
+.bp-img-lightbox-stage:active {
+    cursor: grabbing;
+}
+.bp-img-lightbox-img {
+    max-width: 90vw;
+    max-height: 84vh;
+    object-fit: contain;
+    user-select: none;
+    -webkit-user-drag: none;
+    transform-origin: center center;
+}
+
+/* ---------- 抽屉顶栏心流锁实时状态说明徽章 ---------- */
+.bp-flowlock-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.3;
+    border: 1px solid color-mix(in srgb, var(--bp-accent, #38bdf8) 45%, transparent);
+    background: color-mix(in srgb, var(--bp-accent, #38bdf8) 14%, transparent);
+    color: var(--bp-accent, #38bdf8);
+    cursor: pointer;
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.bp-flowlock-pill[data-lock="active"] {
+    border-color: color-mix(in srgb, #10b981 55%, transparent);
+    background: color-mix(in srgb, #10b981 16%, transparent);
+    color: #10b981;
+}
+.bp-flowlock-pill[data-lock="busy"] {
+    border-color: color-mix(in srgb, #f59e0b 55%, transparent);
+    background: color-mix(in srgb, #f59e0b 16%, transparent);
+    color: #f59e0b;
+}
+.bp-flowlock-pill:hover {
+    filter: brightness(1.08);
 }

@@ -56,6 +56,8 @@ const ARTIFACT_PICK_FILE = 'blueprint:artifact-pick-file';
 const WORKSPACE_FILES_LIST = 'blueprint:workspace-files-list';
 const WORKSPACE_FILE_READ = 'blueprint:workspace-file-read';
 const WORKSPACE_REVEAL_FILE = 'blueprint:workspace-reveal-file';
+const WORKSPACE_OPEN_FILE = 'blueprint:workspace-open-file';
+const WORKSPACE_COPY_IMAGE = 'blueprint:workspace-copy-image';
 const NOTE_SEND = 'blueprint:note-send';
 const INBOX_RESOLVE = 'blueprint:inbox-resolve';
 const INBOX_STATUS = 'blueprint:inbox-status';
@@ -121,6 +123,7 @@ const EMBED_SYNC = 'blueprint:embed-sync';
 const EMBED_READY = 'blueprint:embed-ready';
 const EMBED_SWITCH_TOPIC = 'blueprint:embed-switch-topic';
 const EMBED_STREAM_EVENT = 'blueprint:embed-stream-event';
+const EMBED_INSERT_TEXT = 'blueprint:embed-insert-text';
 const EVENT_CHANNEL = 'blueprint:event';
 
 const WINDOW_FILE = path.join(__dirname, 'renderer', 'window.html');
@@ -236,7 +239,7 @@ async function storeOrReferenceAttachment({
 }
 
 function register(host) {
-    const { app, BrowserWindow, WebContentsView, dialog, ipcMain, shell } = require('electron');
+    const { app, BrowserWindow, WebContentsView, dialog, ipcMain, shell, clipboard, nativeImage } = require('electron');
     const { PRELOAD_ROLES, resolveAppPreload } = require('../services/preloadPaths');
     let blueprintWindow = null;
     let embedChatView = null;
@@ -330,8 +333,18 @@ function register(host) {
         getHistoryQueue,
         getAgentConfigManager,
         preferNativeModelOverride: Boolean(host.hooks?.on),
-        onTriggerFlowlock: (agentId, topicId) => triggerMainFlowlock('flowlock-recover', { agentId, topicId }),
+        onTriggerFlowlock: (agentId, topicId, opts = {}) => triggerMainFlowlock('flowlock-start', {
+            agentId,
+            topicId,
+            heartbeatSeconds: opts.heartbeatSeconds || 10,
+            prompt: opts.prompt || '',
+            startImmediately: Boolean(opts.startImmediately),
+            idleOnly: opts.idleOnly !== false,
+        }),
         onStopFlowlock: (agentId, topicId) => triggerMainFlowlock('flowlock-stop', { agentId, topicId }),
+        getFlowlockStatus: (agentId) => (mainBridge
+            ? mainBridge.call('flowlock-status', { agentId }).catch(() => null)
+            : Promise.resolve(null)),
         readSettings: host.readSettings,
         getBackgroundTransport,
         listAgents: async () => {
@@ -617,6 +630,17 @@ function register(host) {
             }
         }
         return { success: true, visible: true };
+    }));
+
+    handleChannel(EMBED_INSERT_TEXT, guardBlueprint(async (payload = {}) => {
+        const text = typeof payload?.text === 'string' ? payload.text : '';
+        if (!text) return { success: false, message: '缺少要插入的引用文本' };
+        if (!embedChatReady || !embedChatView || embedChatView.webContents.isDestroyed()) {
+            return { success: false, message: '嵌入聊天视图尚未就绪' };
+        }
+        embedChatView.webContents.send(EMBED_INSERT_TEXT, { text });
+        try { embedChatView.webContents.focus(); } catch {}
+        return { success: true };
     }));
 
     handleChannel(OPEN, (event) => {
@@ -1089,14 +1113,30 @@ function register(host) {
             return { success: false, message: '请先打开一个蓝图工作。' };
         }
         let worktreesToClean = [];
+        let forgeProjectsToClean = [];
         let deletedEmbedActive = false;
         try {
             const beforeState = await projectStore.readWorkState(workspacePath, workId);
             const dropIds = projectStore.collectSubtreeIds(beforeState.nodes || [], payload.nodeId);
             const droppedNodes = (beforeState.nodes || []).filter((n) => n && dropIds.has(n.id));
+            const survivingForgeIds = new Set(
+                (beforeState.nodes || [])
+                    .filter((n) => n && !dropIds.has(n.id) && n.forgeProjectId)
+                    .map((n) => n.forgeProjectId),
+            );
             worktreesToClean = droppedNodes
                 .filter((n) => n.worktreePath)
                 .map((n) => ({ worktreePath: n.worktreePath, branch: n.isolation?.branch || '' }));
+            const seenForge = new Set();
+            for (const n of droppedNodes) {
+                if (n.forgeProjectId && !survivingForgeIds.has(n.forgeProjectId) && !seenForge.has(n.forgeProjectId)) {
+                    seenForge.add(n.forgeProjectId);
+                    forgeProjectsToClean.push({
+                        forgeProjectId: n.forgeProjectId,
+                        maid: n.agentName || n.agentId || 'Blueprint',
+                    });
+                }
+            }
             if (pendingEmbedScope) {
                 deletedEmbedActive = droppedNodes.some((n) => (
                     n.nodeType !== 'external'
@@ -1106,6 +1146,7 @@ function register(host) {
             }
         } catch {
             worktreesToClean = [];
+            forgeProjectsToClean = [];
         }
         const result = await projectStore.deleteNodeSubtree({
             workspacePath,
@@ -1119,6 +1160,13 @@ function register(host) {
                 worktreePath: wt.worktreePath,
                 branch: wt.branch,
                 deleteBranch: true,
+            }).catch(() => {});
+        }
+        for (const fp of forgeProjectsToClean) {
+            await worktreeManager.deleteNodeForgeProject({
+                forgeProjectId: fp.forgeProjectId,
+                maid: fp.maid,
+                workspaceService,
             }).catch(() => {});
         }
         nodeRunner.syncWork(result.state);
@@ -1326,11 +1374,29 @@ function register(host) {
         if (prevNode?.flowlock?.enabled === true && res.node?.flowlock?.enabled !== true) {
             await nodeRunner.clearNodeFlowlockRequest(res.node).catch(() => {});
         }
-        if (res.node?.flowlock?.enabled === true && res.node.status === 'running') {
-            const initialMessageId = nodeRunner.getActiveMessageId(res.node.topicId) || '';
+        let flowlockRuntime = null;
+        if (res.node?.flowlock?.enabled === true) {
+            const isRunning = res.node.status === 'running';
+            const initialMessageId = isRunning ? (nodeRunner.getActiveMessageId(res.node.topicId) || '') : '';
             await nodeRunner.armNodeFlowlockRequest(res.node, initialMessageId).catch(() => {});
+            // 点开蓝锁仅挂载并锁定该 Agent（startImmediately: false），绝不在用户未输入时擅自开跑；
+            // 等用户发消息或点「开始」并完成本轮后，心流锁再按心跳自动续跑。
+            flowlockRuntime = await triggerMainFlowlock('flowlock-start', {
+                agentId: res.node.agentId,
+                topicId: res.node.topicId,
+                heartbeatSeconds: res.node.flowlock.heartbeatSeconds || 10,
+                prompt: res.node.flowlock.prompt || '',
+                startImmediately: false,
+                idleOnly: !payload.takeover,
+            });
         }
-        return { success: true, data: res.state, node: res.node, takeoverFrom: res.takeoverFrom || null };
+        return {
+            success: true,
+            data: res.state,
+            node: res.node,
+            takeoverFrom: res.takeoverFrom || null,
+            flowlockRuntime,
+        };
     }));
 
     // N13：查询主窗口 Flowlock 运行态（该 Agent 是否已锁、锁在哪个话题），供节点锁按钮回显占用/等待。
@@ -1513,6 +1579,41 @@ function register(host) {
         }
         shell.showItemInFolder(absPath);
         return { success: true, data: { relPath, absPath } };
+    }));
+
+    handleChannel(WORKSPACE_OPEN_FILE, guardBlueprint(async (payload = {}) => {
+        const workspacePath = payload.workspacePath || activeWorkRef?.workspacePath;
+        if (!workspacePath) {
+            return { success: false, message: '请先打开一个蓝图工作。' };
+        }
+        const { relPath, absPath } = projectStore.resolveWorkspaceRelativePath(workspacePath, payload.relPath);
+        const fsExtra = require('fs-extra');
+        if (!await fsExtra.pathExists(absPath)) {
+            return { success: false, message: `文件尚未生成或已被移动：${relPath}` };
+        }
+        const errText = await shell.openPath(absPath);
+        if (errText) {
+            return { success: false, message: `打开文件失败：${errText}` };
+        }
+        return { success: true, data: { relPath, absPath } };
+    }));
+
+    handleChannel(WORKSPACE_COPY_IMAGE, guardBlueprint(async (payload = {}) => {
+        const workspacePath = payload.workspacePath || activeWorkRef?.workspacePath;
+        if (!workspacePath) {
+            return { success: false, message: '请先打开一个蓝图工作。' };
+        }
+        const { relPath, absPath } = projectStore.resolveWorkspaceRelativePath(workspacePath, payload.relPath);
+        const fsExtra = require('fs-extra');
+        if (!await fsExtra.pathExists(absPath)) {
+            return { success: false, message: `图片不存在或已被移动：${relPath}` };
+        }
+        const img = nativeImage.createFromPath(absPath);
+        if (!img || img.isEmpty()) {
+            return { success: false, message: `无法解码图片：${relPath}` };
+        }
+        clipboard.writeImage(img);
+        return { success: true, data: { relPath, size: img.getSize() } };
     }));
 
     handleChannel(NOTE_SEND, guardBlueprint(async (payload = {}) => {
