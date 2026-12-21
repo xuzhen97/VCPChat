@@ -2619,13 +2619,44 @@ function createNodeRunner({
         });
 
         const persistedNode = work?.nodes?.find((n) => n && n.id === entry.nodeId);
-        if (persistedNode && persistedNode.nodeType !== 'external' && persistedNode.flowlock?.enabled && typeof onTriggerFlowlock === 'function') {
-            void Promise.resolve(onTriggerFlowlock(entry.agentId, scope.topicId, {
-                heartbeatSeconds: persistedNode.flowlock.heartbeatSeconds || 10,
-                prompt: persistedNode.flowlock.prompt || '',
-                startImmediately: true,
-                idleOnly: true,
-            })).catch(() => {});
+        if (persistedNode && persistedNode.nodeType !== 'external' && persistedNode.flowlock?.enabled) {
+            const textNoCode = String(rawMessageText || '').replace(/```[\s\S]*?```/g, '');
+            const hasTerminalFlowlockCmd = /\[\[Flowlock::(?:Complete|Stop|Fail)\]\]/i.test(textNoCode);
+            const isUpstreamErr = /^\s*\[(?:UPSTREAM_)?ERROR\]/i.test(String(rawMessageText || ''));
+            const isTerminalState = persistedNode.status === 'waiting' || persistedNode.status === 'done' || persistedNode.status === 'error';
+            if (hasTerminalFlowlockCmd || isUpstreamErr || isTerminalState) {
+                try {
+                    const offRes = await projectStore.setNodeFlowlock({
+                        workspacePath: entry.workspacePath,
+                        workId: entry.workId,
+                        nodeId: entry.nodeId,
+                        enabled: false,
+                        heartbeatSeconds: persistedNode.flowlock.heartbeatSeconds || 10,
+                        prompt: persistedNode.flowlock.prompt || '',
+                        appDataRoot,
+                    });
+                    work = offRes.state;
+                    syncWork(work);
+                    await clearNodeFlowlockRequest(persistedNode).catch(() => {});
+                    emitEvent({
+                        type: 'node-status',
+                        workId: entry.workId,
+                        nodeId: entry.nodeId,
+                        topicId: scope.topicId,
+                        status: offRes.node?.status || persistedNode.status,
+                        state: work,
+                    });
+                } catch (err) {
+                    logger.warn?.('[BlueprintRunner] 自动关闭节点 Flowlock 失败:', err?.message || err);
+                }
+            } else if (typeof onTriggerFlowlock === 'function') {
+                void Promise.resolve(onTriggerFlowlock(entry.agentId, scope.topicId, {
+                    heartbeatSeconds: persistedNode.flowlock.heartbeatSeconds || 10,
+                    prompt: persistedNode.flowlock.prompt || '',
+                    startImmediately: true,
+                    idleOnly: true,
+                })).catch(() => {});
+            }
         }
     }
 

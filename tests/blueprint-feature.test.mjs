@@ -1652,3 +1652,26 @@ test('抽屉顶栏防挤压与 Flowlock 全链路挂接：onRequestStart 与 NOD
     const html = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'window.html'), 'utf8');
     assert.match(html, /id="bp-drawer-flowlock-pill"/, '抽屉顶栏应展示心流锁状态说明徽章');
 });
+
+test('收件箱排序与时间展示：待处理优先且同组按最新时间倒序，卡片显示可读时间戳', () => {
+    const windowJs = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'window.js'), 'utf8');
+    const inboxBlock = windowJs.slice(windowJs.indexOf('function renderDrawerInbox('), windowJs.indexOf('function renderDrawerInbox(') + 1600);
+    assert.match(inboxBlock, /itemTimeMs\(b\) - itemTimeMs\(a\)/, '同状态收件与提案应按最新时间倒序排列');
+    const cardBlock = windowJs.slice(windowJs.indexOf('function buildInboxCardEl('), windowJs.indexOf('function buildInboxCardEl(') + 2200);
+    assert.match(cardBlock, /formatShortTime\(/, '收件箱卡片元信息应显示时间');
+
+    const noteCardBlock = windowJs.slice(windowJs.indexOf('function buildNoteCardEl('), windowJs.indexOf('function renderDrawerNotes('));
+    assert.match(noteCardBlock, /formatShortTime\(/, '纸条卡片应显示寄出与回执时间');
+    const notesBlock = windowJs.slice(windowJs.indexOf('function renderDrawerNotes('), windowJs.indexOf('function formatInboxStatusLabel('));
+    assert.match(notesBlock, /noteTimeMs\(b\) - noteTimeMs\(a\)/, '纸条应按待回执优先且最新时间倒序排列');
+});
+
+test('Flowlock 防死循环重燃：模型输出 Complete/Stop/Fail、进入 waiting/done 或上游报错时自动关锁不再重触发', () => {
+    const runnerSrc = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'nodeRunner.js'), 'utf8');
+    const startIdx = runnerSrc.indexOf('async function onTurnPersisted(');
+    const endIdx = runnerSrc.indexOf('async function answerInboxItem(', startIdx);
+    const persistedBlock = runnerSrc.slice(startIdx, endIdx > startIdx ? endIdx : startIdx + 24000);
+    assert.match(persistedBlock, /hasTerminalFlowlockCmd/, '应检测模型输出的 Flowlock 退出指令');
+    assert.match(persistedBlock, /setNodeFlowlock\([\s\S]*enabled:\s*false/, '命中退出/等待/报错条件时应自动关闭节点 Flowlock');
+    assert.match(persistedBlock, /clearNodeFlowlockRequest\(persistedNode\)/, '命中退出条件时应清理 pending flowlockRequest');
+});

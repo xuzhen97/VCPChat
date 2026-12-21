@@ -2628,16 +2628,43 @@ function buildNoteCardEl(note, currentNodeId, nodeNameById) {
             </div>
             <span class="bp-art-ver"></span>
         </div>
+        <div class="bp-art-meta"></div>
         <p class="bp-art-summary"></p>
+        <div class="bp-inbox-audit-bar" hidden></div>
         <div class="bp-note-reply-box" hidden></div>
     `;
     const dirTitle = note.toNodeId === currentNodeId
         ? `收到来自 ${fromLabel}`
         : (note.fromNodeId === currentNodeId ? `寄往 ${toLabel}` : `${fromLabel} → ${toLabel}`);
     card.querySelector('strong').textContent = dirTitle;
-    card.querySelector('.bp-art-kind').textContent = note.id;
+    card.querySelector('.bp-art-kind').textContent = note.wantReply ? '需回执' : '仅同步';
     card.querySelector('.bp-art-ver').textContent = formatNoteStatusLabel(note.status);
-    card.querySelector('.bp-art-summary').textContent = note.content;
+    const sendTime = formatShortTime(note.createdAt || note.updatedAt);
+    const replyTime = note.repliedAt ? formatShortTime(note.repliedAt) : '';
+    const metaParts = [`${fromLabel} → ${toLabel}`];
+    if (sendTime) metaParts.push(`寄出 ${sendTime}`);
+    if (replyTime) metaParts.push(`回执 ${replyTime}`);
+    card.querySelector('.bp-art-meta').textContent = metaParts.join(' · ');
+
+    const summaryEl = card.querySelector('.bp-art-summary');
+    summaryEl.textContent = note.content || '';
+    if ((note.content || '').length > 160) {
+        summaryEl.classList.add('is-collapsible', 'is-collapsed');
+        const bar = card.querySelector('.bp-inbox-audit-bar');
+        if (bar) {
+            bar.hidden = false;
+            const toggleBtn = document.createElement('button');
+            toggleBtn.type = 'button';
+            toggleBtn.className = 'bp-cmd-btn bp-mini-link';
+            toggleBtn.textContent = '展开全文';
+            toggleBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const collapsed = summaryEl.classList.toggle('is-collapsed');
+                toggleBtn.textContent = collapsed ? '展开全文' : '收起全文';
+            });
+            bar.appendChild(toggleBtn);
+        }
+    }
     const replyEl = card.querySelector('.bp-note-reply-box');
     if (note.replyContent) {
         replyEl.textContent = `回执：${note.replyContent}`;
@@ -2691,6 +2718,15 @@ function renderDrawerNotes(node) {
         }
     }
 
+    const noteTimeMs = (n) => Math.max(Number(n?.updatedAt) || 0, Number(n?.repliedAt) || 0, Number(n?.createdAt) || 0);
+    const notePriority = (n) => ((n?.status === 'awaiting_reply' || n?.status === 'pending' || n?.status === 'error') ? 0 : 1);
+    const sortNotes = (list) => [...list].sort((a, b) => {
+        const pa = notePriority(a);
+        const pb = notePriority(b);
+        if (pa !== pb) return pa - pb;
+        return noteTimeMs(b) - noteTimeMs(a);
+    });
+
     const otherNotes = notes.filter((n) => n && n.fromNodeId !== node.id && n.toNodeId !== node.id);
     const nodeSectionEl = $('bp-note-node-section');
     const nodeListEl = $('bp-note-node-list');
@@ -2701,7 +2737,7 @@ function renderDrawerNotes(node) {
         if (!related.length) {
             nodeListEl.innerHTML = '<p class="bp-empty-hint">该节点暂无纸条往来。</p>';
         } else {
-            for (const note of [...related].reverse()) {
+            for (const note of sortNotes(related)) {
                 nodeListEl.appendChild(buildNoteCardEl(note, node.id, nodeNameById));
             }
         }
@@ -2716,7 +2752,7 @@ function renderDrawerNotes(node) {
     if (allSectionEl) allSectionEl.hidden = otherNotes.length === 0;
     if (allListEl) {
         allListEl.innerHTML = '';
-        for (const note of [...otherNotes].reverse()) {
+        for (const note of sortNotes(otherNotes)) {
             allListEl.appendChild(buildNoteCardEl(note, node.id, nodeNameById));
         }
     }
@@ -2785,9 +2821,10 @@ function buildInboxCardEl(item, nodeNameById, artifactById) {
     const verEl = card.querySelector('.bp-art-ver');
     verEl.textContent = formatInboxStatusLabel(item.status);
     verEl.dataset.inboxStatus = item.status || 'pending';
+    const timeStr = formatShortTime(item.updatedAt || item.createdAt || item.resolvedAt);
     card.querySelector('.bp-art-meta').textContent = art
-        ? `节点：${ownerLabel} · ${art.path}（v${art.version || 1} · ${formatArtifactDigest(art)}）`
-        : `节点：${ownerLabel} · ${item.id}`;
+        ? `节点：${ownerLabel} · ${art.path}（v${art.version || 1} · ${formatArtifactDigest(art)}）${timeStr ? ` · ${timeStr}` : ''}`
+        : `节点：${ownerLabel} · ${item.id}${timeStr ? ` · ${timeStr}` : ''}`;
     const fullSummaryText = item.prompt || (art?.summary || '');
     const summaryEl = card.querySelector('.bp-art-summary');
     summaryEl.textContent = fullSummaryText;
@@ -2994,7 +3031,8 @@ function buildProposalCardEl(prop, nodeNameById) {
     `;
     card.querySelector('strong').textContent = prop.title;
     card.querySelector('.bp-art-ver').textContent = statusText;
-    card.querySelector('.bp-art-meta').textContent = `提出节点：${srcLabel} · 建议 ${prop.items.length} 个节点`;
+    const propTime = formatShortTime(prop.updatedAt || prop.createdAt || prop.appliedAt);
+    card.querySelector('.bp-art-meta').textContent = `提出节点：${srcLabel} · 建议 ${prop.items.length} 个节点${propTime ? ` · ${propTime}` : ''}`;
     if (prop.summary) {
         const sumEl = card.querySelector('.bp-art-summary');
         sumEl.textContent = prop.summary;
@@ -3143,7 +3181,18 @@ function renderDrawerInbox(node) {
     const totalPending = allPending.length + pendingProposals.length;
     const nodeItems = inbox.filter((i) => i && i.nodeId === node.id);
     const otherItems = inbox.filter((i) => i && i.nodeId !== node.id);
-    const sortByPending = (list) => [...list].sort((a, b) => (a.status === 'pending' ? -1 : 1) - (b.status === 'pending' ? -1 : 1));
+    const itemTimeMs = (entry) => Math.max(
+        Number(entry?.updatedAt) || 0,
+        Number(entry?.createdAt) || 0,
+        Number(entry?.resolvedAt) || 0,
+        Number(entry?.appliedAt) || 0,
+    );
+    const sortByPending = (list) => [...list].sort((a, b) => {
+        const pa = a?.status === 'pending' ? 0 : 1;
+        const pb = b?.status === 'pending' ? 0 : 1;
+        if (pa !== pb) return pa - pb;
+        return itemTimeMs(b) - itemTimeMs(a);
+    });
 
     if ($('bp-drawer-inbox-count')) {
         $('bp-drawer-inbox-count').textContent = String(totalPending);
