@@ -1675,3 +1675,18 @@ test('Flowlock 防死循环重燃：模型输出 Complete/Stop/Fail、进入 wai
     assert.match(persistedBlock, /setNodeFlowlock\([\s\S]*enabled:\s*false/, '命中退出/等待/报错条件时应自动关闭节点 Flowlock');
     assert.match(persistedBlock, /clearNodeFlowlockRequest\(persistedNode\)/, '命中退出条件时应清理 pending flowlockRequest');
 });
+
+test('嵌入聊天视图防串台与跨窗同步：屏蔽 Flowlock 切话题拦截、传 preferredTopicId、清理残留流与可见性补刷', () => {
+    const rendererIdx = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'renderer', 'index.js'), 'utf8');
+    assert.match(rendererIdx, /disableEmbedFlowlockTopicGuard/, '嵌入模式应屏蔽 Flowlock 单话题锁对节点切换的拦截');
+    assert.match(rendererIdx, /preferredTopicId:\s*topicId/, '跨 Agent 切换时应向 selectItem 传入 preferredTopicId 防止先加载错误话题');
+    assert.match(rendererIdx, /withPreservedLastActiveTopic/, '嵌入切换不应覆盖主窗口的 lastActiveTopic 记忆');
+    assert.match(rendererIdx, /discardStreamingMessage\?\.\(id\)/, '切换节点重置时应清理底层残留流式状态');
+    assert.match(rendererIdx, /epoch !== activeTopicEpoch \|\| isSwitchingTopic/, '异步切话题期间应门控镜像流避免插队');
+
+    const indexSrc = fs.readFileSync(path.join(projectRoot, 'modules', 'blueprint', 'index.js'), 'utf8');
+    assert.match(indexSrc, /embedChatVisible/, '主进程应追踪嵌入视图可见状态');
+    assert.match(indexSrc, /embedStreamBusy \|\| !embedChatVisible/, '嵌入视图隐藏期间的历史写入应登记待刷新并在重显时补刷');
+    assert.match(indexSrc, /getActiveStreamSnapshot/, '切换回节点时应附带后台活跃流快照以恢复正在工作状态');
+    assert.match(rendererIdx, /activeStream\?\.messageId/, '切回活跃节点后应重放活跃流气泡与已有文本进度');
+});

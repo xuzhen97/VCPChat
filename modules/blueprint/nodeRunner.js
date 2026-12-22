@@ -3885,6 +3885,20 @@ function createNodeRunner({
         onTurnPersisted,
         executeToolCommand,
         getActiveMessageId: (topicId) => activeMessageIds.get(topicId) || null,
+        getActiveStreamSnapshot: (topicId) => {
+            if (!topicId) return null;
+            const messageId = activeMessageIds.get(topicId) || '';
+            if (!messageId) return null;
+            const buf = streamBuffers.get(topicId);
+            const entry = topicIndex.get(topicId);
+            return {
+                messageId,
+                text: typeof buf?.text === 'string' ? buf.text : '',
+                agentId: entry?.agentId || '',
+                agentName: entry?.agentName || '',
+                topicId,
+            };
+        },
         clear,
     };
 }

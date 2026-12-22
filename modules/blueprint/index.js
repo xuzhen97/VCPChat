@@ -244,6 +244,7 @@ function register(host) {
     let blueprintWindow = null;
     let embedChatView = null;
     let embedChatReady = false;
+    let embedChatVisible = false;
     let pendingEmbedScope = null;
     let unregisterEmbedAdmissionSender = null; // { agentId, topicId }
     let activeWorkRef = null; // { workspacePath, workId }
@@ -403,12 +404,22 @@ function register(host) {
             },
         });
     };
+    const sendEmbedSwitchTopic = (scope, extra = {}) => {
+        if (!embedChatReady || !embedChatView || embedChatView.webContents.isDestroyed() || !scope?.topicId) return;
+        const activeStream = typeof nodeRunner.getActiveStreamSnapshot === 'function'
+            ? nodeRunner.getActiveStreamSnapshot(scope.topicId)
+            : null;
+        embedChatView.webContents.send(EMBED_SWITCH_TOPIC, {
+            ...scope,
+            ...extra,
+            activeStream,
+        });
+    };
     const flushDeferredEmbedRefresh = (topicId) => {
         if (!topicId || !deferredEmbedRefreshTopics.has(topicId)) return;
         deferredEmbedRefreshTopics.delete(topicId);
-        if (embedChatReady && embedChatView && !embedChatView.webContents.isDestroyed() && pendingEmbedScope
-            && pendingEmbedScope.topicId === topicId) {
-            embedChatView.webContents.send(EMBED_SWITCH_TOPIC, { ...pendingEmbedScope, refresh: true });
+        if (pendingEmbedScope && pendingEmbedScope.topicId === topicId) {
+            sendEmbedSwitchTopic(pendingEmbedScope, { refresh: true });
         }
     };
     const offStartHook = host.hooks?.on?.('chat:request-start', (messageId, context) => {
@@ -428,7 +439,7 @@ function register(host) {
                         const stillBusy = typeof nodeRunner.getActiveMessageId === 'function'
                             && Boolean(nodeRunner.getActiveMessageId(topicId));
                         if (!stillBusy) {
-                            embedChatView.webContents.send(EMBED_SWITCH_TOPIC, { ...pendingEmbedScope, refresh: true });
+                            sendEmbedSwitchTopic(pendingEmbedScope, { refresh: true });
                         }
                     }
                 }, 420);
@@ -446,11 +457,11 @@ function register(host) {
             && Boolean(nodeRunner.getActiveMessageId(written?.topicId));
         if (embedChatReady && embedChatView && !embedChatView.webContents.isDestroyed() && pendingEmbedScope
             && written?.itemId === pendingEmbedScope.agentId && written?.topicId === pendingEmbedScope.topicId) {
-            if (embedStreamBusy) {
+            if (embedStreamBusy || !embedChatVisible) {
                 deferredEmbedRefreshTopics.add(written.topicId);
             } else {
                 deferredEmbedRefreshTopics.delete(written.topicId);
-                embedChatView.webContents.send(EMBED_SWITCH_TOPIC, { ...pendingEmbedScope, refresh: true });
+                sendEmbedSwitchTopic(pendingEmbedScope, { refresh: true });
             }
         }
     });
@@ -582,7 +593,7 @@ function register(host) {
         }
         embedChatReady = true;
         if (pendingEmbedScope) {
-            embedChatView.webContents.send(EMBED_SWITCH_TOPIC, pendingEmbedScope);
+            sendEmbedSwitchTopic(pendingEmbedScope);
         }
         return { success: true };
     });
@@ -590,6 +601,7 @@ function register(host) {
     handleChannel(EMBED_SYNC, guardBlueprint(async (payload = {}) => {
         const visible = Boolean(payload?.visible);
         if (!visible) {
+            embedChatVisible = false;
             if (embedChatView && !embedChatView.webContents.isDestroyed()) {
                 embedChatView.setVisible?.(false);
                 embedChatView.setBounds({ x: 0, y: 0, width: 0, height: 0 });
@@ -604,9 +616,12 @@ function register(host) {
         const width = Math.max(0, Math.round(Number(raw.width) || 0));
         const height = Math.max(0, Math.round(Number(raw.height) || 0));
         if (width < 40 || height < 40) {
+            embedChatVisible = false;
             view.setVisible?.(false);
             return { success: true, visible: false };
         }
+        const becameVisible = !embedChatVisible;
+        embedChatVisible = true;
         view.setBounds({ x, y, width, height });
         view.setVisible?.(true);
         const agentId = typeof payload?.agentId === 'string' ? payload.agentId.trim() : '';
@@ -619,14 +634,19 @@ function register(host) {
                 || pendingEmbedScope.topicId !== topicId
                 || (pendingEmbedScope.nodeModel || '') !== nodeModel
                 || (theme && (pendingEmbedScope.theme || '') !== theme);
+            const hasDeferred = deferredEmbedRefreshTopics.has(topicId);
+            const forceRefresh = Boolean(payload?.refresh || becameVisible || hasDeferred);
+            if (hasDeferred) deferredEmbedRefreshTopics.delete(topicId);
             pendingEmbedScope = {
                 agentId,
                 topicId,
                 nodeModel,
                 theme: theme || pendingEmbedScope?.theme || '',
             };
-            if (embedChatReady && changed) {
-                view.webContents.send(EMBED_SWITCH_TOPIC, pendingEmbedScope);
+            if (embedChatReady && (changed || forceRefresh)) {
+                sendEmbedSwitchTopic(pendingEmbedScope, {
+                    refresh: forceRefresh && !changed,
+                });
             }
         }
         return { success: true, visible: true };

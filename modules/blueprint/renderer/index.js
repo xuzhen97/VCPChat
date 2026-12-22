@@ -59,6 +59,7 @@ export function install(context = {}) {
             let activeTopicEpoch = 0;
             let switchQueue = Promise.resolve();
             let desiredScopeKey = '';
+            let isSwitchingTopic = false;
             const mirroredIds = new Set();
             const nativeOwnedIds = new Set();
             const streamQueues = new Map();
@@ -70,8 +71,41 @@ export function install(context = {}) {
                     sweepTimers.delete(messageId);
                 }
             };
+            // 嵌入视图只负责展示用户当前选中的蓝图节点话题，不能被主窗口/同 Agent 其他话题的 Flowlock 锁定拦截
+            const disableEmbedFlowlockTopicGuard = () => {
+                const fm = typeof window !== 'undefined' ? window.flowlockManager : null;
+                if (fm && typeof fm.getLockedTopicId === 'function' && !fm.__bpEmbedUnlocked) {
+                    fm.getLockedTopicId = () => null;
+                    fm.__bpEmbedUnlocked = true;
+                }
+            };
+            disableEmbedFlowlockTopicGuard();
+            const withPreservedLastActiveTopic = async (agentId, fn) => {
+                const storageKey = agentId ? `lastActiveTopic_${agentId}_agent` : '';
+                let prevVal = null;
+                let hasPrev = false;
+                try {
+                    if (storageKey && typeof localStorage !== 'undefined') {
+                        prevVal = localStorage.getItem(storageKey);
+                        hasPrev = prevVal !== null;
+                    }
+                } catch { /* ignore */ }
+                try {
+                    return await fn();
+                } finally {
+                    try {
+                        if (storageKey && typeof localStorage !== 'undefined') {
+                            if (hasPrev) localStorage.setItem(storageKey, prevVal);
+                            else localStorage.removeItem(storageKey);
+                        }
+                    } catch { /* ignore */ }
+                }
+            };
             const resetEmbedStreamState = () => {
                 activeTopicEpoch += 1;
+                for (const id of mirroredIds) {
+                    try { messageRenderer?.discardStreamingMessage?.(id); } catch { /* ignore */ }
+                }
                 mirroredIds.clear();
                 nativeOwnedIds.clear();
                 streamQueues.clear();
@@ -81,8 +115,9 @@ export function install(context = {}) {
                 sweepTimers.clear();
             };
 
+            let enqueueMirroredStreamRef = null;
             chatAPI.onBlueprintEmbedSwitchTopic((payload = {}) => {
-                const { agentId, topicId, refresh = false, nodeModel, theme } = payload || {};
+                const { agentId, topicId, refresh = false, nodeModel, theme, activeStream = null } = payload || {};
                 if (theme) syncEmbedTheme(theme);
                 if (nodeModel !== undefined) syncEmbedNodeModel(nodeModel);
                 if (!agentId || !topicId) return Promise.resolve();
@@ -96,22 +131,58 @@ export function install(context = {}) {
 
                 switchQueue = switchQueue.then(async () => {
                     if (desiredScopeKey !== targetKey) return;
+                    disableEmbedFlowlockTopicGuard();
+                    isSwitchingTopic = true;
                     try {
-                        const agentSwitched = refs?.currentSelectedItem?.get?.()?.id !== agentId;
-                        if (agentSwitched) {
-                            const item = itemListManager?.findItemById?.(agentId, 'agent');
-                            if (!item) return;
-                            await chatManager?.selectItem?.(item.id, 'agent', item.name, item.avatarUrl, item.config || item);
-                            if (desiredScopeKey !== targetKey) return;
-                        }
-                        if (refs?.currentTopicId?.get?.() !== topicId) {
-                            await chatManager?.selectTopic?.(topicId);
-                        } else if (refresh || agentSwitched) {
-                            await chatManager?.syncHistoryFromFile?.(agentId, 'agent', topicId);
-                        }
+                        await withPreservedLastActiveTopic(agentId, async () => {
+                            const agentSwitched = refs?.currentSelectedItem?.get?.()?.id !== agentId;
+                            if (agentSwitched) {
+                                const item = itemListManager?.findItemById?.(agentId, 'agent');
+                                if (!item) return;
+                                await chatManager?.selectItem?.(
+                                    item.id,
+                                    'agent',
+                                    item.name,
+                                    item.avatarUrl,
+                                    item.config || item,
+                                    { preferredTopicId: topicId }
+                                );
+                                if (desiredScopeKey !== targetKey) return;
+                            }
+                            if (refs?.currentTopicId?.get?.() !== topicId) {
+                                await chatManager?.selectTopic?.(topicId);
+                            } else if (refresh || agentSwitched || scopeChanged) {
+                                await chatManager?.syncHistoryFromFile?.(agentId, 'agent', topicId);
+                            }
+                        });
                         if (nodeModel !== undefined) syncEmbedNodeModel(nodeModel);
                     } catch (error) {
                         console.warn('[BlueprintEmbed] switch topic failed:', error?.message || error);
+                    } finally {
+                        if (desiredScopeKey === targetKey) {
+                            isSwitchingTopic = false;
+                            if (activeStream?.messageId && typeof enqueueMirroredStreamRef === 'function') {
+                                const ctx = {
+                                    agentId,
+                                    agentName: activeStream.agentName || undefined,
+                                    topicId,
+                                    itemType: 'agent',
+                                };
+                                enqueueMirroredStreamRef({
+                                    type: 'start',
+                                    messageId: activeStream.messageId,
+                                    context: ctx,
+                                });
+                                if (activeStream.text) {
+                                    enqueueMirroredStreamRef({
+                                        type: 'data',
+                                        messageId: activeStream.messageId,
+                                        chunk: { choices: [{ delta: { content: activeStream.text } }] },
+                                        context: ctx,
+                                    });
+                                }
+                            }
+                        }
                     }
                 });
                 return switchQueue;
@@ -143,7 +214,7 @@ export function install(context = {}) {
                     sweepTimers.set(messageId, timer);
                 };
                 const handleMirroredStream = async (payload = {}, epoch = activeTopicEpoch) => {
-                    if (epoch !== activeTopicEpoch) return;
+                    if (epoch !== activeTopicEpoch || isSwitchingTopic) return;
                     const messageId = String(payload?.messageId || '').trim();
                     if (!messageId) return;
                     if (nativeOwnedIds.has(messageId)) return;
@@ -242,6 +313,7 @@ export function install(context = {}) {
                     });
                     streamQueues.set(messageId, settled);
                 };
+                enqueueMirroredStreamRef = enqueueMirroredStream;
                 chatAPI.onBlueprintEmbedStreamEvent((payload) => { enqueueMirroredStream(payload); });
             }
             chatAPI.onBlueprintEmbedInsertText?.(({ text } = {}) => {
