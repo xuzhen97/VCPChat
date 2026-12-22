@@ -6,7 +6,7 @@ const MANAGED_TYPES = new Set(['agent_thinking', 'start', 'data', 'end', 'error'
 const MAX_RETIRED_SESSIONS = 2048;
 
 /** Adapts preload's externally-produced VCP stream events to owner-scoped handles. */
-export function createVcpStreamBridge({ createConsumer, reportError = console.error } = {}) {
+export function createVcpStreamBridge({ createConsumer, onOperationSettled = null, reportError = console.error } = {}) {
     if (typeof createConsumer !== 'function') throw new TypeError('VCP stream bridge requires a consumer factory');
     const operations = new Map();
     const consumers = new Map();
@@ -73,6 +73,15 @@ export function createVcpStreamBridge({ createConsumer, reportError = console.er
             if (operations.get(sessionId)?.handle === handle) operations.delete(sessionId);
             if (consumers.get(sessionId) === consumer) consumers.delete(sessionId);
             if (messageOperations.get(messageId) === sessionId) messageOperations.delete(messageId);
+            try {
+                onOperationSettled?.({
+                    messageId,
+                    streamOperationId: sessionId,
+                    context,
+                });
+            } catch (error) {
+                reportError('[VcpStreamBridge] onOperationSettled failed', error);
+            }
         });
         operation = operations.get(sessionId);
         operation.handle = handle;

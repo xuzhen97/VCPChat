@@ -868,7 +868,8 @@ window.itemListManager = (() => {
             setStreamOwnerActive(owner, true);
             return true;
         }
-        if (event.type === 'end' || event.type === 'error' || event.type === 'full_response') {
+        if (event.type === 'end' || event.type === 'error' || event.type === 'full_response'
+            || event.type === 'remove_message' || event.type === 'no_ai_response') {
             setStreamOwnerActive(owner, false);
             return true;
         }

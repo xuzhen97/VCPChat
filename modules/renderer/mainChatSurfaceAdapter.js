@@ -246,6 +246,7 @@ export function createMainChatSurfaceAdapter({
                 cancelStream: (messageId, reason) => bridge.cancelOperation(messageId, reason),
             }),
         }),
+        onOperationSettled: detail => streamServices.onOperationSettled?.(detail),
     });
     let disposed = false;
     const unloadHandler = () => { void api.dispose(); };

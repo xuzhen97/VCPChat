@@ -973,6 +973,15 @@ mainChatSettingsPresentationOwner.configureStartup({
                 composerContextPressureController?.refresh?.();
             },
             onLiveStreamPressure: payload => composerContextPressureController?.setLiveStream?.(payload),
+            onOperationSettled: detail => {
+                if (!detail?.context) return;
+                window.itemListManager?.consumeStreamActivityEvent?.({
+                    type: 'end',
+                    messageId: detail.messageId,
+                    streamOperationId: detail.streamOperationId,
+                    context: detail.context,
+                });
+            },
 
             showForwardModal,
             provideCapabilities: window.VCPNextShellController?.provideChatCapabilities,

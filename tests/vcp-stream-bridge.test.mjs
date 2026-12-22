@@ -276,3 +276,31 @@ test('user stop before IPC commits the existing placeholder once and rejects lat
     assert.equal(bridge.accept({ type: 'start', messageId: 'pending', context }), false);
     await bridge.dispose();
 });
+
+test('onOperationSettled fires with streamOperationId and context when an operation is cancelled locally', async () => {
+    const settled = [];
+    const context = { agentId: 'agent-1', topicId: 'topic-1' };
+    const bridge = createVcpStreamBridge({
+        createConsumer: () => ({
+            prepare: async () => {},
+            consume: () => {},
+            persist: async () => {},
+        }),
+        onOperationSettled: detail => settled.push(detail),
+    });
+
+    assert.equal(bridge.accept({
+        type: 'start',
+        messageId: 'msg-cancel-settled',
+        streamOperationId: 'msg-cancel-settled:op-1',
+        context,
+    }), true);
+    await bridge.cancelOperation('msg-cancel-settled', 'user-stop');
+    await waitUntil(() => settled.length === 1);
+    assert.deepEqual(settled, [{
+        messageId: 'msg-cancel-settled',
+        streamOperationId: 'msg-cancel-settled:op-1',
+        context,
+    }]);
+    await bridge.dispose();
+});
