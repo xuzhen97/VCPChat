@@ -10,6 +10,8 @@
     <link rel="stylesheet" href="../Forummodules/forum.css">
     <link rel="stylesheet" href="memo.css">
     <link rel="stylesheet" href="memo-thread.css">
+    <link rel="stylesheet" href="memo-lab.css">
+    <link rel="stylesheet" href="memo-riverfix.css">
     <link rel="stylesheet" href="../styles/components/text-zoom-modal.css">
     <!-- KaTeX for LaTeX rendering -->
     <link rel="stylesheet" href="../vendor/katex.min.css">
@@ -32,11 +34,12 @@
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" aria-hidden="true"><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="12" cy="18" r="2"/><path d="M7 6h10M5 8v3a3 3 0 0 0 3 3h1a3 3 0 0 1 3 2m7-8v3a3 3 0 0 1-3 3h-1a3 3 0 0 0-3 2"/></svg>
                     <span>记忆脉络</span>
                 </button>
+                <button type="button" class="nav-pill-btn" id="lab-open" aria-haspopup="dialog" aria-controls="memo-lab"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 3h8M10 3v7L4 20h16L14 10V3M8 14h8"/></svg>实验室</button>
             </div>
         </div>
         <div class="nav-right">
-            <button id="create-memo-btn" class="jelly-btn nav-create-btn">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+            <button type="button" id="create-memo-btn" class="nav-pill-btn nav-create-btn">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
                 新建日记
             </button>
 
@@ -85,6 +88,10 @@
             <div class="content-header">
                 <div id="current-folder-name" class="folder-title">所有日记</div>
                 <div class="header-actions">
+                    <div id="rf-maint" hidden role="group" aria-label="记忆维护">
+                        <button type="button" data-mode="check" aria-haspopup="dialog">◎ Tag 联检</button>
+                        <button type="button" data-mode="train" aria-haspopup="dialog">↻ 代际训练</button>
+                    </div>
                     <button id="batch-edit-btn" class="glass-btn">
                         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg>
                         批量管理
@@ -710,5 +717,39 @@
         </section>
     </section>
     <script src="memo-thread.js"></script>
+    <dialog id="memo-lab" aria-label="观澜 · 记忆实验室">
+        <form class="ml-bar">
+            <strong>观澜</strong><input name="query" type="search" maxlength="4000" placeholder="输入记忆线索，可附 [2026-12]" required autofocus>
+            <label>返回 K <input name="k" type="number" min="1" max="100" value="10" required></label>
+            <label>候选 <input name="candidateK" type="number" min="1" max="100" value="100" required></label>
+            <label title="使用 Jev 服务评估候选正文，可能产生费用"><input name="jev" type="checkbox" checked> Jev</label>
+            <label title="测量文件独有 Tag 与 V5 零跳种子的双曲距离"><input name="linkLab" type="checkbox" checked> Link</label>
+            <button class="ml-run">检索</button><button type="button" class="ml-close" aria-label="关闭实验室">关闭</button>
+        </form>
+        <div class="ml-bar">
+            <select aria-label="索引范围"><option value="all">全库</option><option value="pick">勾选索引</option></select>
+            <input class="ml-maid" maxlength="256" placeholder="首行署名（可选）" aria-label="首行署名">
+            <button type="button" class="ml-toggle" aria-controls="ml-indices" aria-expanded="false" hidden>展开索引</button>
+            <div class="ml-filter" hidden><input type="search" placeholder="过滤索引名称…" aria-label="过滤索引名称"> <small></small></div>
+            <span role="status"></span>
+        </div>
+        <div id="ml-indices" class="ml-folders" hidden></div>
+        <div class="ml-body"></div>
+    </dialog>
+    <script src="memo-link-lab.js"></script>
+    <script src="memo-lab.js"></script>
+    <dialog id="rf-editor" aria-label="RiverFix 链接编辑器">
+        <header><b>◇ RiverFix · 链接文件</b><button type="button" class="glass-btn" data-rf="close">关闭</button></header>
+        <input class="glass-input" placeholder="链接文件名（默认 .md）" aria-label="链接文件名">
+        <small>Title: 标题　·　每行一条 Link: 源 → 目标 [权重]　·　↔ 双向，权重 0–2，0 禁用</small>
+        <textarea class="glass-input" spellcheck="false" aria-label="链接声明" placeholder="Title: 示例&#10;Link: 特异标签 → 父概念 [1.0]"></textarea>
+        <footer><button class="glass-btn danger" data-rf="delete">删除链接</button><span role="status"></span><button class="glass-btn primary" data-rf="save">保存链接</button></footer>
+    </dialog>
+    <script src="memo-riverfix.js"></script>
+    <dialog id="rf-review" aria-labelledby="rf-heading">
+        <header><strong id="rf-heading"></strong><button class="glass-btn" type="button">关闭</button></header>
+        <p role="status"></p><section></section><footer></footer>
+    </dialog>
+    <script src="memo-maintenance.js"></script>
 </body>
 </html>

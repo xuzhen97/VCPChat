@@ -521,15 +521,21 @@ class PluginAgentOperationService {
                     throw new TypeError('同步 Agent Topic DTO 无效。');
                 }
                 const previous = byId.get(dto.id);
+                const nextUnread = dto.unread ?? previous?.unread ?? false;
                 const next = {
                     ...(previous || {}),
                     id: dto.id,
                     name: dto.name,
                     createdAt: dto.createdAt,
                     locked: dto.locked ?? previous?.locked ?? true,
-                    unread: dto.unread ?? previous?.unread ?? false,
+                    unread: nextUnread,
                     creatorSource: previous?.creatorSource ?? 'ui',
                 };
+                if (nextUnread) {
+                    next.unreadSource = previous?.unreadSource || 'sync';
+                } else {
+                    delete next.unreadSource;
+                }
                 byId.set(dto.id, next);
             }
             const nextTopics = [...byId.values()]
@@ -900,6 +906,7 @@ class PluginAgentOperationService {
             const timestamp = Date.now();
             const topic = {
                 id: topicId, name: title, createdAt: timestamp, unread: true,
+                unreadSource: 'plugin',
                 creatorSource: 'plugin:TopicSponsor',
                 _creator: { agentName: speaker.name, agentId: speaker.id, timestamp },
                 taskDispatch: { key, fingerprint, sourceTopicId: sourceId },
@@ -918,6 +925,9 @@ class PluginAgentOperationService {
         if (command === 'ReadTopicContent') throw new Error('历史读取已迁移至 TopicMemo.GetTopicContent');
         if (command === 'ListUnlockedTopics' || command === 'ReadUnlockedTopics') {
             throw new Error('手动话题锁已退役；请使用 TopicMemo.ListTopics 发现话题，并按 ID 点读所需正文');
+        }
+        if (['RegisterVirtualTopic','ListVirtualTopics','ReadInbox','AckInbox','UnregisterVirtualTopic'].includes(command)) {
+            return require('./virtualTopics').control({ ...args, command });
         }
         this.assertCommand('topic', command);
         if (command === 'ReplyToTopic' && args.mode === 'new_topic') {
@@ -965,6 +975,7 @@ class PluginAgentOperationService {
                 createdAt: timestamp,
 
                 unread: true,
+                unreadSource: 'plugin',
                 creatorSource: 'plugin:TopicSponsor',
                 _creator: { agentName: agent.name, agentId: agent.id, timestamp },
                 ...(flowlockRequest ? { flowlockRequest } : {}),

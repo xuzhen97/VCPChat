@@ -17,6 +17,10 @@ const PROVIDER_DEFAULTS = Object.freeze({
 const RETRYABLE_STATUS_CODES = new Set([429, 500, 502, 503, 504, 529]);
 const QUESTION_TYPES = new Set(['noul', 'choice', 'score']);
 
+function isDecisionModel(model) {
+    return /^gemini-decision(?:-|$)/i.test(model.split('/').pop());
+}
+
 function parsePositiveInteger(value, fallback, max = Number.MAX_SAFE_INTEGER) {
     const parsed = Number.parseInt(value, 10);
     if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
@@ -67,12 +71,6 @@ class JevClient {
             || 'typesafe'
         ).trim().toLowerCase();
         const defaults = PROVIDER_DEFAULTS[provider] || PROVIDER_DEFAULTS.typesafe;
-        const url = String(
-            overrides.url
-            || this.options.url
-            || process.env.JEV_API_URL
-            || defaults.url
-        ).trim();
         const apiKeys = parseApiKeys(
             overrides.apiKey
             || this.options.apiKey
@@ -84,6 +82,11 @@ class JevClient {
             || this.options.model
             || process.env.JEV_MODEL
             || defaults.model
+        ).trim();
+        const decision = isDecisionModel(model);
+        const url = String(decision
+            ? (overrides.url ?? this.options.url ?? process.env.JEV_API_URL ?? '')
+            : (overrides.url || this.options.url || process.env.JEV_API_URL || defaults.url)
         ).trim();
         const timeoutMs = parsePositiveInteger(
             overrides.timeoutMs
@@ -119,6 +122,7 @@ class JevClient {
             url,
             apiKeys,
             model,
+            decision,
             timeoutMs,
             maxRetries,
             retryBaseDelayMs,
@@ -274,7 +278,7 @@ class JevClient {
         }
     }
 
-    _contextHeaders(state, questions, config) {
+    _contextHeaders(state, questions, config, body) {
         // Same lightweight weights as context compaction; not a tokenizer count
         // or a guarantee of the provider's actual budget.
         const count = value => {
@@ -284,6 +288,18 @@ class JevClient {
             }
             return Math.ceil(cost);
         };
+        if (config.decision) {
+            // JPEG bytes are not text tokens. Reserve image headroom and bound transport separately.
+            const visual = Array.isArray(body.input) && body.input[1]?.type === 'image';
+            const over = visual ? body.input[1].data.length > 4194304 || count({...body, input: body.input[0]}) > 230000 : count(body) > 240000;
+            if (over) {
+                throw new JevClientError('Decision 上下文估算超过 240000 tokens，已取消请求。', {
+                    code: 'JEV_CONTEXT_TOO_LARGE',
+                    provider: config.provider
+                });
+            }
+            return {};
+        }
         const total = count({ state, questions });
         let largest = 0;
         for (const [key, question] of Object.entries(questions)) {
@@ -310,7 +326,7 @@ class JevClient {
             Authorization: `Bearer ${apiKey}`,
             'Content-Type': 'application/json'
         };
-        if (config.provider === 'openrouter') {
+        if (!config.decision && config.provider === 'openrouter') {
             if (config.referer) headers['HTTP-Referer'] = config.referer;
             if (config.title) headers['X-OpenRouter-Title'] = config.title;
         }
@@ -369,7 +385,9 @@ class JevClient {
         const config = this._resolveConfig(options);
         if (!config.url || !config.apiKeys.length || !config.model) {
             throw new JevClientError(
-                'Jev 尚未配置，请设置一个或多个 JEV_API_KEY，并按需设置 JEV_PROVIDER、JEV_API_URL 与 JEV_MODEL。',
+                config.decision
+                    ? 'Gemini Decision 尚未配置，请填写完整 API URL 和 API Key。'
+                    : 'Jev 尚未配置，请设置一个或多个 JEV_API_KEY，并按需设置 JEV_PROVIDER、JEV_API_URL 与 JEV_MODEL。',
                 {
                     code: 'JEV_NOT_CONFIGURED',
                     provider: config.provider
@@ -377,16 +395,40 @@ class JevClient {
             );
         }
 
-        const body = {
-            model: config.model,
-            state,
-            questions
-        };
+        // Share one image across questions and retries without counting Base64 as text.
+        let assets;
+        if (options.screenImage && !config.decision) {
+            const raw = options.screenImage;
+            if (typeof raw !== 'string' || raw.length > 4194304) throw new Error('Invalid or oversized Jev screenshot');
+            const bytes = Buffer.from(raw.replace(/^data:image\/(?:png|jpe?g);base64,/i, ''), 'base64');
+            const image = require('sharp')(bytes, { limitInputPixels: 32000000 });
+            const meta = await image.metadata();
+            if (!['jpeg', 'png'].includes(meta.format) || (meta.pages || 1) > 1) throw new Error('Jev requires a static PNG or JPEG');
+            let data = bytes;
+            if (Math.max(meta.width, meta.height) > 1568 || meta.orientation || meta.isProgressive || meta.depth !== 'uchar') {
+                image.rotate().resize(1568, 1568, { fit: 'inside', withoutEnlargement: true });
+                data = await (meta.format === 'png' ? image.png() : image.jpeg({ quality: 90, progressive: false })).toBuffer();
+            }
+            if (data.length > 3145728) throw new Error('Oversized Jev screenshot');
+            const key = `img_${require('node:crypto').randomUUID()}`;
+            assets = { [key]: { type: 'image', format: meta.format, data_base64: data.toString('base64') } };
+            const context = typeof state === 'object' && state !== null && !Array.isArray(state) ? state : { context: state };
+            let field = 'photo';
+            while (Object.hasOwn(context, field)) field = '_' + field;
+            state = { ...context, [field]: key };
+        }
+        const body = config.decision
+            ? { model: config.model, input: options.screenImage ? [
+                { type: 'text', text: JSON.stringify(state) },
+                { type: 'image', mime_type: 'image/jpeg', data: options.screenImage }
+            ] : typeof state === 'string' ? state : JSON.stringify(state), questions }
+            : { model: config.model, state, questions, ...(assets ? { assets } : {}) };
         // 一次 decide（包括其全部重试）固定使用同一个 Key。
         const apiKey = this._selectApiKey(config.apiKeys);
         const headers = this._buildHeaders(config, apiKey, {
             ...options.headers,
-            ...this._contextHeaders(state, questions, config)
+            ...this._contextHeaders(state, questions, config, body),
+            ...(assets ? { 'TypeSafe-Danger-Zone-Images': 'true' } : {})
         });
         const proxyAgent = this._getProxyAgent(config.proxyUrl);
         let lastError = null;
@@ -450,3 +492,4 @@ module.exports = jevClient;
 module.exports.JevClient = JevClient;
 module.exports.JevClientError = JevClientError;
 module.exports.parseApiKeys = parseApiKeys;
+module.exports.isDecisionModel = isDecisionModel;

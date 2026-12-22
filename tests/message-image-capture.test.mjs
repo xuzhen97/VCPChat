@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { setTimeout as pause } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { collectCapturePayload } from '../modules/messageImage/renderer/layout.js';
+import { collectCapturePayload, exportCards } from '../modules/messageImage/renderer/layout.js';
 
 const require = createRequire(import.meta.url);
 const fs = require('node:fs');
@@ -52,7 +52,7 @@ function createFakeElectron({ rects = [{ x: 0, y: 0, width: 100, height: 40 }], 
                 },
                 executeJavaScript: async (code) => {
                     this.executed.push(code);
-                    if (code.includes('data-message-image-target')) return rects;
+                    if (code.includes('data-message-image-target')) return typeof rects === 'function' ? rects(code) : rects;
                     return null;
                 },
             };
@@ -91,6 +91,35 @@ function createFakeElectron({ rects = [{ x: 0, y: 0, width: 100, height: 40 }], 
     };
 
     return { FakeBrowserWindow, nativeImage, windows, events };
+}
+
+for (const [mode, role, left, right, expected] of [
+    ['panel', 'assistant', 54, 1125, [0, 154]],
+    ['immersive', 'assistant', 228.5, 908.5, [228, 681]],
+    ['bubble', 'user', 850, 1080, [850, 275]],
+]) {
+    test(`适应内容按 ${mode} 的可见左右沿截取，保留头像和名字`, async (t) => {
+        const { window } = new JSDOM('', { runScripts: 'outside-only' });
+        t.after(() => window.close());
+        window.requestAnimationFrame = (callback) => callback();
+        const rect = (a, b) => ({ left: a, right: b, top: 0, bottom: 60, width: b - a, height: 60 });
+        window.Element.prototype.getBoundingClientRect = function () {
+            if (this.matches('.message-item')) return rect(0, 1125);
+            if (this.matches('.chat-avatar')) return role === 'user' ? rect(1085, 1125) : rect(0, 40);
+            if (this.matches('.sender-name')) return rect(left, left + 100);
+            return rect(left, right);
+        };
+        window.Range.prototype.getClientRects = () => [rect(left, left + 16)];
+        const shots = [];
+        const fake = createFakeElectron({ rects: (code) => window.eval(code), onScreenshot: ({ clip }) => shots.push([clip.x, clip.width]) });
+        const engine = createCaptureEngine({ BrowserWindow: fake.FakeBrowserWindow, nativeImage: fake.nativeImage });
+        t.after(() => engine.dispose());
+        const avatar = mode === 'immersive' ? '' : '<div class="chat-avatar"></div>';
+        const html = `<div class="message-item ${role}">${avatar}<div class="details-and-bubble-wrapper">
+            <div class="name-time-block"><span class="sender-name">名字</span></div><div class="md-content"><p>好</p></div></div></div>`;
+        await engine.render({ bodyAttrs: [['class', 'chat-presentation-' + mode]], items: [{ fit: true, width: 1125, html }] });
+        assert.deepEqual(shots[0], expected);
+    });
 }
 
 test('captureEngine 复用离屏窗口并在空闲超时后自动销毁，dispose 立即释放', async () => {
@@ -506,6 +535,49 @@ for (const mode of ['abort', 'timeout']) {
     });
 }
 
+test('分页目录使用时间戳，重名才递增编号，文件仍为独占写入', async (t) => {
+    const root = process.cwd();
+    const url = pathToFileURL(path.join(root, 'main.html')).href;
+    const senderFrame = { url };
+    const sender = { mainFrame: senderFrame, isDestroyed: () => false, getType: () => 'window', getURL: () => url };
+    const handlers = {};
+    const electron = {
+        app: { once() {}, removeListener() {}, getPath: () => root },
+        ipcMain: { handle: (name, fn) => { handlers[name] = fn; }, removeHandler() {} },
+        BrowserWindow: { fromWebContents() {} },
+        dialog: { showOpenDialog: async () => ({ filePaths: [root] }) },
+        session: { fromPartition: () => ({
+            webRequest: { onBeforeRequest() {}, onBeforeSendHeaders() {} },
+            setPermissionRequestHandler() {}, setPermissionCheckHandler() {},
+        }) },
+    };
+    const id = require.resolve('electron');
+    const feature = require.resolve('../modules/messageImage');
+    const previous = [require.cache[id], require.cache[feature]];
+    require.cache[id] = { exports: electron, loaded: true };
+    delete require.cache[feature];
+    t.after(() => [id, feature].forEach((key, i) => {
+        if (previous[i]) require.cache[key] = previous[i];
+        else delete require.cache[key];
+    }));
+    const handle = require(feature).register({ projectRoot: root });
+    t.after(() => handle.dispose());
+    const dirs = [];
+    const files = [];
+    t.mock.method(fs.promises, 'mkdtemp', async (prefix) => prefix + 'a8Kp2Z');
+    t.mock.method(fs.promises, 'mkdir', async (dir) => {
+        dirs.push(dir);
+        if (dirs.length === 1) throw Object.assign(new Error('重名'), { code: 'EEXIST' });
+    });
+    t.mock.method(fs.promises, 'writeFile', async (file, _, options) => files.push([file, options.flag]));
+    const png = Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001000000000000000000', 'hex');
+    const saved = await handlers['message-image:output']({ senderFrame, sender }, 'pages', [png, png]);
+    assert.equal(saved.ok, true, saved.error);
+    assert.match(path.basename(saved.filePath), /^对话 \d{8}-\d{6} \(2\)$/);
+    assert.equal(saved.filePath, dirs[0] + ' (2)');
+    assert.deepEqual(files, ['001.png', '002.png'].map((name) => [path.join(saved.filePath, name), 'wx']));
+});
+
 test('createCaptureSession 放行跨代 agentId 头像、群头像、集中头像、立绘缓存与用户头像，拦截 AppData 非受管资源', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'msgimg-session-'));
     try {
@@ -576,5 +648,242 @@ test('createCaptureSession 放行跨代 agentId 头像、群头像、集中头�
         assert.equal(check(blockedAgentConfig), false);
     } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('严格动画岛可选，深层段落或图标不会让外层布局容器误判为两张卡片', (t) => {
+    const { window } = new JSDOM(`<div data-vcp-animation-island="a"><article>A</article><article>B</article></div>
+        <div id="vcp-root"><div><span><img></span></div><div><section><p>B</p></section></div></div>`);
+    t.after(() => window.close());
+    const cards = exportCards([window.document.body]);
+    assert.deepEqual(cards.map(({ node }) => node.localName), ['article', 'article', 'div']);
+    assert.equal(cards.at(-1).node.id, 'vcp-root');
+});
+
+test('exportCards 列出回复里 HTML 内容的纵向卡片；排除的卡片与适应内容标记写入负载', () => {
+    const dom = new JSDOM(`<!DOCTYPE html><body><div id="chatMessages">
+        <div class="message-item assistant" data-message-id="1" style="padding:0">
+            <div class="details-and-bubble-wrapper"><div class="md-content">
+                <p>正文</p>
+                <div id="vcp-root"><style>.card{border:1px solid}</style>
+                    <div class="card"><div class="t" style="font-weight:700">今日天气</div>多云</div>
+                    <div class="card"><h3>未来三天</h3>小雨</div>
+                </div>
+                <pre><code><div id="vcp-root"><div class="card">代码里的示例</div></div></code></pre>
+            </div></div>
+        </div>
+        <div class="message-item user" data-message-id="2" style="padding:0"><div id="vcp-root"><p>单块内容</p></div></div>
+    </div></body>`, { url: 'file:///app/main.html', pretendToBeVisual: true });
+    const { window } = dom;
+    const items = [...window.document.querySelectorAll('.message-item')];
+    for (const item of items) item.getBoundingClientRect = () => ({ width: 700, height: 120 });
+    const prevWindow = globalThis.window;
+    const prevGetComputedStyle = globalThis.getComputedStyle;
+    globalThis.window = window;
+    globalThis.getComputedStyle = window.getComputedStyle;
+    try {
+        const cards = exportCards(items);
+        assert.deepEqual(cards.map((card) => card.label), ['消息 1 · 1. 今日天气', '消息 1 · 2. 未来三天', '消息 2 · 3. 单块内容']);
+        const settings = { tools: true, thoughts: true, pad: 0, scale: 1, fit: true, width: null, excluded: new Set([cards[0].node, cards[2].root]) };
+        const payload = collectCapturePayload(items, settings, { background: { r: 0, g: 0, b: 0 } });
+        assert.doesNotMatch(payload.items[0].html, /今日天气/);
+        assert.match(payload.items[0].html, /未来三天/);
+        assert.doesNotMatch(payload.items[1].html, /单块内容/);
+        assert.equal(payload.items[0].fit, true);
+        assert.equal(collectCapturePayload([items[1]], settings).items[0].fit, true);
+        assert.equal(payload.items[1].fit, true);
+        assert.equal(payload.page, undefined);
+        const paged = collectCapturePayload(items.slice(0, 1), { ...settings, fit: undefined, width: 360, page: { width: 1080, height: 1920 } },
+            { background: { r: 0, g: 0, b: 0 }, page: { width: 1080, height: 1920 } });
+        assert.deepEqual(paged.page, { width: 1080, height: 1920 });
+        assert.match(paged.items[0].html, /class="md-content" style="width: 100%[^"]*max-width: 100%/);
+    } finally {
+        globalThis.window = prevWindow;
+        globalThis.getComputedStyle = prevGetComputedStyle;
+        window.close();
+    }
+});
+
+test('collectCapturePayload 在关闭工具调用时清理空壳角色分界线与 tool-process 外壳，但保留真实正文与非空分界', () => {
+    const dom = new JSDOM(`<!DOCTYPE html><html><body>
+        <div id="chatMessages">
+            <div class="message-item assistant" id="m-legacy">
+                <div class="md-content">
+                    <div class="vcp-role-divider role-user type-start"><span class="divider-text">User 分界之始</span></div>
+                    <div class="vcp-tool-result-bubble" data-vcp-block-type="tool-result">res1</div>
+                    <div class="vcp-role-divider role-user type-end"><span class="divider-text">User 分界之末</span></div>
+                    <br>
+                    <div class="vcp-role-divider role-user type-start"><span class="divider-text">User 分界之始</span></div>
+                    <div class="vcp-tool-result-bubble" data-vcp-block-type="tool-result">res2</div>
+                    <div class="vcp-role-divider role-user type-end"><span class="divider-text">User 分界之末</span></div>
+                    <br>
+                    <p class="answer">最终回答</p>
+                </div>
+            </div>
+            <div class="message-item assistant" id="m-mixed">
+                <div class="md-content">
+                    <div class="vcp-role-divider role-user type-start"><span class="divider-text">User 分界之始</span></div>
+                    <p class="keep-me">分界内正文</p>
+                    <div class="vcp-tool-result-bubble" data-vcp-block-type="tool-result">res</div>
+                    <div class="vcp-role-divider role-user type-end"><span class="divider-text">User 分界之末</span></div>
+                    <div class="vcp-role-divider role-assistant type-start"><span class="divider-text">Assistant 分界之始</span></div>
+                    <div class="vcp-role-divider role-assistant type-end"><span class="divider-text">Assistant 分界之末</span></div>
+                </div>
+            </div>
+            <div class="message-item assistant" id="m-process-collapsed">
+                <div class="md-content">
+                    <section class="vcp-tool-process" data-variant="turn">
+                        <button type="button" class="vcp-tool-process-toggle" data-vcp-block-type="tool-process">已处理 · 2 次工具调用</button>
+                        <div class="vcp-tool-process-body" style="display:none">
+                            <div class="vcp-tool-use-bubble" data-vcp-block-type="tool-use">req</div>
+                        </div>
+                        <button type="button" class="vcp-tool-process-artifact" data-vcp-block-type="tool-process">图片 / 媒体结果 · 查看</button>
+                    </section>
+                    <section class="vcp-tool-process" data-vcp-block-type="tool-process">
+                        <button type="button" class="vcp-tool-process-toggle">工具过程 · 1 请求</button>
+                        <div class="vcp-tool-process-body"><div class="vcp-tool-use-bubble">req2</div></div>
+                    </section>
+                    <p class="final">折叠后顶格正文</p>
+                </div>
+            </div>
+            <div class="message-item assistant" id="m-process-expanded">
+                <div class="md-content">
+                    <section class="vcp-tool-process" data-variant="turn">
+                        <button type="button" class="vcp-tool-process-toggle" data-vcp-block-type="tool-process">已处理 · 2 次工具调用</button>
+                        <div class="vcp-tool-process-body">
+                            <div class="vcp-tool-use-bubble" data-vcp-block-type="tool-use">req1</div>
+                            <div class="vcp-role-divider role-user type-start"><span class="divider-text">User 分界之始</span></div>
+                            <div class="vcp-tool-result-bubble" data-vcp-block-type="tool-result">res1</div>
+                            <div class="vcp-role-divider role-user type-end"><span class="divider-text">User 分界之末</span></div>
+                            <p class="mid-prose">中间说明正文</p>
+                            <div class="vcp-tool-use-bubble" data-vcp-block-type="tool-use">req2</div>
+                        </div>
+                    </section>
+                    <p class="final">展开后最终回答</p>
+                </div>
+            </div>
+            <div class="message-item assistant" id="m-nested-trailing">
+                <div class="md-content">
+                    <p class="lead">前段正文</p>
+                    <div class="vcp-role-divider role-assistant type-start"><span class="divider-text">Assistant 分界之始</span></div>
+                    <div class="vcp-role-divider role-user type-start"><span class="divider-text">User 分界之始</span></div>
+                    <div class="vcp-tool-result-bubble" data-vcp-block-type="tool-result">nested</div>
+                    <div class="vcp-role-divider role-user type-end"><span class="divider-text">User 分界之末</span></div>
+                    <div class="vcp-role-divider role-assistant type-end"><span class="divider-text">Assistant 分界之末</span></div>
+                    <br>
+                </div>
+            </div>
+            <div class="message-item assistant" id="m-between-prose">
+                <div class="md-content">
+                    <p class="p1">上段</p>
+                    <div class="vcp-tool-use-bubble" data-vcp-block-type="tool-use">req</div>
+                    <br>
+                    <p class="p2">下段</p>
+                </div>
+            </div>
+            <div class="message-item assistant" id="m-unwrapped-batch-data">
+                <div class="md-content">
+                    <div class="vcp-role-divider role-user type-start"><span class="divider-text">User 分界之始</span></div>
+                    <pre data-vcp-tool-data="true" data-vcp-block-type="tool-batch-data">【工具返回批次开始】</pre>
+                    <div class="vcp-tool-call-summary-bubble" data-vcp-block-type="tool-call-summary" data-vcp-tool-data="true">摘要</div>
+                    <pre data-vcp-tool-data="true" data-vcp-block-type="tool-batch-data">【工具返回批次结束】</pre>
+                    <div class="vcp-role-divider role-user type-end"><span class="divider-text">User 分界之末</span></div>
+                    <p class="after-batch">批次后正文</p>
+                </div>
+            </div>
+            <div class="message-item assistant" id="m-trailing-multi-tools">
+                <div class="md-content">
+                    <p class="only-prose">唯一正文</p>
+                    <br>
+                    <div class="vcp-tool-use-bubble" data-vcp-block-type="tool-use">t1</div>
+                    <br>
+                    <div class="vcp-tool-use-bubble" data-vcp-block-type="tool-use">t2</div>
+                    <br>
+                </div>
+            </div>
+        </div>
+    </body></html>`, { url: 'file:///app/index.html' });
+
+    const prevGlobals = {
+        window: globalThis.window,
+        document: globalThis.document,
+        getComputedStyle: globalThis.getComputedStyle,
+    };
+    const { window } = dom;
+    globalThis.window = window;
+    globalThis.document = window.document;
+    globalThis.getComputedStyle = window.getComputedStyle.bind(window);
+    try {
+        const parse = (html) => new JSDOM(html).window.document;
+        const baseOpts = { width: 640, thoughts: true, timestamps: true, pad: 12, scale: 1 };
+
+        // 1. legacy 模式连续多组 User 分界包裹工具结果 -> 全清且去掉开头孤立 <br>
+        const legacyOff = collectCapturePayload([window.document.getElementById('m-legacy')], { ...baseOpts, tools: false });
+        const legacyDoc = parse(legacyOff.items[0].html);
+        assert.equal(legacyDoc.querySelectorAll('.vcp-role-divider').length, 0);
+        assert.equal(legacyDoc.querySelectorAll('.vcp-tool-result-bubble').length, 0);
+        assert.equal(legacyDoc.querySelectorAll('.md-content br').length, 0);
+        assert.equal(legacyDoc.querySelector('.answer')?.textContent, '最终回答');
+
+        // tools: true 时必须原样保留
+        const legacyOn = collectCapturePayload([window.document.getElementById('m-legacy')], { ...baseOpts, tools: true });
+        const legacyOnDoc = parse(legacyOn.items[0].html);
+        assert.equal(legacyOnDoc.querySelectorAll('.vcp-role-divider').length, 4);
+        assert.equal(legacyOnDoc.querySelectorAll('.vcp-tool-result-bubble').length, 2);
+
+        // 2. 分界内夹杂真实正文，以及本身不含工具的空分界 -> 分界线都必须保留
+        const mixedOff = collectCapturePayload([window.document.getElementById('m-mixed')], { ...baseOpts, tools: false });
+        const mixedDoc = parse(mixedOff.items[0].html);
+        assert.equal(mixedDoc.querySelectorAll('.vcp-tool-result-bubble').length, 0);
+        assert.equal(mixedDoc.querySelectorAll('.vcp-role-divider').length, 4);
+        assert.equal(mixedDoc.querySelector('.keep-me')?.textContent, '分界内正文');
+
+        // 3. process 折叠态与 grouped 纯工具组 -> 整块外壳连同空 <section> 一并清除
+        const collapsedOff = collectCapturePayload([window.document.getElementById('m-process-collapsed')], { ...baseOpts, tools: false });
+        const collapsedDoc = parse(collapsedOff.items[0].html);
+        assert.equal(collapsedDoc.querySelectorAll('.vcp-tool-process').length, 0);
+        assert.equal(collapsedDoc.querySelectorAll('[data-vcp-block-type="tool-process"]').length, 0);
+        assert.equal(collapsedDoc.querySelector('.final')?.textContent, '折叠后顶格正文');
+
+        // 4. process 展开态含中间正文 -> 删按钮、工具与空壳分界，完整保留中间正文
+        const expandedOff = collectCapturePayload([window.document.getElementById('m-process-expanded')], { ...baseOpts, tools: false });
+        const expandedDoc = parse(expandedOff.items[0].html);
+        assert.equal(expandedDoc.querySelectorAll('[data-vcp-block-type="tool-process"]').length, 0);
+        assert.equal(expandedDoc.querySelectorAll('.vcp-tool-use-bubble, .vcp-tool-result-bubble, .vcp-role-divider').length, 0);
+        assert.equal(expandedDoc.querySelector('.mid-prose')?.textContent, '中间说明正文');
+        assert.equal(expandedDoc.querySelector('.final')?.textContent, '展开后最终回答');
+
+        // 5. 嵌套分界包裹工具结果 + 末尾孤立 <br> -> 一并清除，保留前段正文
+        const nestedOff = collectCapturePayload([window.document.getElementById('m-nested-trailing')], { ...baseOpts, tools: false });
+        const nestedDoc = parse(nestedOff.items[0].html);
+        assert.equal(nestedDoc.querySelectorAll('.vcp-role-divider, .vcp-tool-result-bubble').length, 0);
+        assert.equal(nestedDoc.querySelectorAll('.md-content br').length, 0);
+        assert.equal(nestedDoc.querySelector('.lead')?.textContent, '前段正文');
+
+        // 6. 上下两段正文之间被工具隔开的单个 <br> -> 保留分隔，避免两段文字粘连
+        const betweenOff = collectCapturePayload([window.document.getElementById('m-between-prose')], { ...baseOpts, tools: false });
+        const betweenDoc = parse(betweenOff.items[0].html);
+        assert.equal(betweenDoc.querySelectorAll('.vcp-tool-use-bubble').length, 0);
+        assert.equal(betweenDoc.querySelectorAll('.md-content br').length, 1);
+        assert.equal(betweenDoc.querySelector('.p1')?.textContent, '上段');
+        assert.equal(betweenDoc.querySelector('.p2')?.textContent, '下段');
+
+        // 7. tool-batch 拆壳后的 data-vcp-tool-data 残余 <pre> -> 一并清除，不阻塞外层分界线清理
+        const batchOff = collectCapturePayload([window.document.getElementById('m-unwrapped-batch-data')], { ...baseOpts, tools: false });
+        const batchDoc = parse(batchOff.items[0].html);
+        assert.equal(batchDoc.querySelectorAll('[data-vcp-tool-data], .vcp-tool-call-summary-bubble, .vcp-role-divider').length, 0);
+        assert.equal(batchDoc.querySelector('.after-batch')?.textContent, '批次后正文');
+
+        // 8. 末尾多组工具与前后多个 <br> -> 末尾空隙对称清干净
+        const trailOff = collectCapturePayload([window.document.getElementById('m-trailing-multi-tools')], { ...baseOpts, tools: false });
+        const trailDoc = parse(trailOff.items[0].html);
+        assert.equal(trailDoc.querySelectorAll('.vcp-tool-use-bubble').length, 0);
+        assert.equal(trailDoc.querySelectorAll('.md-content br').length, 0);
+        assert.equal(trailDoc.querySelector('.only-prose')?.textContent, '唯一正文');
+    } finally {
+        globalThis.window = prevGlobals.window;
+        globalThis.document = prevGlobals.document;
+        globalThis.getComputedStyle = prevGlobals.getComputedStyle;
+        window.close();
     }
 });

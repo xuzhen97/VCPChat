@@ -38,13 +38,14 @@ class GlobalJevService {
         const settings = await this.settingsManager.readSettings();
         const provider = normalizeProvider(settings?.jevProvider);
         const defaults = PROVIDER_DEFAULTS[provider];
+        const model = String(settings?.jevModel || defaults.model).trim();
 
         return {
             enabled: settings?.jevEnabled === true,
             provider,
-            url: String(settings?.jevApiUrl || defaults.url).trim(),
+            url: String(settings?.jevApiUrl || (defaultClient.isDecisionModel(model) ? '' : defaults.url)).trim(),
             apiKey: String(settings?.jevApiKey || '').trim(),
-            model: String(settings?.jevModel || defaults.model).trim(),
+            model,
             timeoutMs: parseInteger(settings?.jevTimeoutMs, 30000, 1000, 300000),
             maxRetries: parseInteger(settings?.jevMaxRetries, 2, 0, 10),
             retryBaseDelayMs: parseInteger(settings?.jevRetryBaseDelayMs, 500, 1, 30000),
@@ -83,6 +84,7 @@ class GlobalJevService {
             timeoutMs: parseInteger(options.timeoutMs, config.timeoutMs, 1, 300000),
             maxRetries: parseInteger(options.maxRetries, config.maxRetries, 0, 10),
             signal: options.signal,
+            ...(options.screenImage ? {screenImage: options.screenImage} : {}),
             headers: options.headers
         });
     }

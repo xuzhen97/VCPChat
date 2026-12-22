@@ -18,6 +18,11 @@ import { createMainChatThemeOwner } from './modules/renderer/mainChatThemeOwner.
 import { createMainChatSettingsPresentationOwner } from './modules/renderer/mainChatSettingsPresentationOwner.js';
 import { createMainChatAttachmentOwner } from './modules/renderer/mainChatAttachmentOwner.js';
 import { createMainChatDraftOwner } from './modules/renderer/mainChatDraftOwner.js';
+import {
+    mountAttachmentSortable,
+    ensureAttachmentClientEditUid,
+    seedAndReconcileMessageAttachments,
+} from './modules/renderer/attachmentSortable.js';
 import { mountInputOptimization } from './modules/renderer/inputOptimization.js';
 import { mountComposerContextPressure } from './modules/renderer/composerContextPressure.js';
 import { createMainChatSendOwner } from './modules/renderer/mainChatSendOwner.js';
@@ -238,52 +243,68 @@ const topicListDomListenerOwner = createDomListenerOwner();
 let inputOptimizationController = null;
 let composerContextPressureController = null;
 const mainChatAttachmentOwner = createMainChatAttachmentOwner({
-    renderPreview: (files, removeAttachmentAt) => {
-        uiHelperFunctions.updateAttachmentPreview(files, attachmentPreviewArea, removeAttachmentAt, {
-            onOpenAttachment: (af, index) => {
-                const editHelper = window.VCPAttachmentEditHelper;
-                const selected = currentSelectedItemRef.get();
-                const topicId = currentTopicIdRef.get();
-                const scope = selected?.id && topicId
-                    ? { itemType: selected.type || 'agent', itemId: selected.id, topicId }
-                    : {};
-                const currentTheme = document.body.classList.contains('light-theme') ? 'light' : 'dark';
-                const fileType = af?.file?.type || af?._fileManagerData?.type || '';
-                const editUid = mainChatAttachmentOwner.getEditUid(af);
-                const attWithUid = editUid && !af?._clientEditUid ? { ...af, _clientEditUid: editUid } : af;
-                if (fileType.startsWith('image/')) {
-                    if (editHelper?.openImageAttachment) {
-                        editHelper.openImageAttachment({
-                            attachment: attWithUid,
-                            targetKind: 'composer',
-                            attachmentIndex: index,
-                            scope,
-                            theme: currentTheme,
-                            electronAPI: chatAPI,
-                            uiHelper: uiHelperFunctions,
-                        });
-                    } else {
-                        chatAPI?.openImageViewer?.({ src: af.localPath, title: af.originalName || af.file?.name, theme: currentTheme });
-                    }
-                    return;
-                }
-                const itemHash = String(af?.hash || af?._fileManagerData?.hash || '').toLowerCase();
-                const pendingExtraCount = itemHash
-                    ? files.filter(f => !(f.isLiveReference || f._fileManagerData?.isLiveReference)
-                        && String(f.hash || f._fileManagerData?.hash || '').toLowerCase() === itemHash).length
-                    : 1;
-                editHelper?.openFileAttachment?.({
-                    attachment: attWithUid,
-                    targetKind: 'composer',
-                    attachmentIndex: index,
-                    scope,
-                    pendingExtraCount,
+    renderPreview: (files, removeAttachmentAt, previewOptions = null) => {
+        if (!previewOptions?.skipDomRebuild) {
+            uiHelperFunctions.updateAttachmentPreview(files, attachmentPreviewArea, removeAttachmentAt, {
+                getFiles: mainChatAttachmentOwner.get,
+                mountSortable: (area) => mountAttachmentSortable({
+                    container: area,
+                    itemSelector: '.attachment-preview-item',
+                    ignoreSelector: '.file-preview-remove-btn',
+                    isLocked: () => Boolean(attachFileBtn?.disabled),
                     electronAPI: chatAPI,
-                    uiHelper: uiHelperFunctions,
-                    doc: document,
-                });
-            },
-        });
+                    onReorder: ({ fromIndex, toIndex, orderedUids }) => mainChatAttachmentOwner.reorder(
+                        fromIndex,
+                        toIndex,
+                        { orderedUids, skipDomRebuild: true }
+                    ),
+                }),
+                onOpenAttachment: (af, index) => {
+                    const editHelper = window.VCPAttachmentEditHelper;
+                    const selected = currentSelectedItemRef.get();
+                    const topicId = currentTopicIdRef.get();
+                    const scope = selected?.id && topicId
+                        ? { itemType: selected.type || 'agent', itemId: selected.id, topicId }
+                        : {};
+                    const currentTheme = document.body.classList.contains('light-theme') ? 'light' : 'dark';
+                    const fileType = af?.file?.type || af?._fileManagerData?.type || '';
+                    const editUid = mainChatAttachmentOwner.getEditUid(af);
+                    const attWithUid = editUid && !af?._clientEditUid ? { ...af, _clientEditUid: editUid } : af;
+                    if (fileType.startsWith('image/')) {
+                        if (editHelper?.openImageAttachment) {
+                            editHelper.openImageAttachment({
+                                attachment: attWithUid,
+                                targetKind: 'composer',
+                                attachmentIndex: index,
+                                scope,
+                                theme: currentTheme,
+                                electronAPI: chatAPI,
+                                uiHelper: uiHelperFunctions,
+                            });
+                        } else {
+                            chatAPI?.openImageViewer?.({ src: af.localPath, title: af.originalName || af.file?.name, theme: currentTheme });
+                        }
+                        return;
+                    }
+                    const currentFiles = mainChatAttachmentOwner.get();
+                    const itemHash = String(af?.hash || af?._fileManagerData?.hash || '').toLowerCase();
+                    const pendingExtraCount = itemHash
+                        ? currentFiles.filter(f => !(f.isLiveReference || f._fileManagerData?.isLiveReference)
+                            && String(f.hash || f._fileManagerData?.hash || '').toLowerCase() === itemHash).length
+                        : 1;
+                    editHelper?.openFileAttachment?.({
+                        attachment: attWithUid,
+                        targetKind: 'composer',
+                        attachmentIndex: index,
+                        scope,
+                        pendingExtraCount,
+                        electronAPI: chatAPI,
+                        uiHelper: uiHelperFunctions,
+                        doc: document,
+                    });
+                },
+            });
+        }
         mainChatDraftOwner?.onAttachmentsChanged?.();
         mainChatSendOwner?.update?.();
         composerContextPressureController?.refresh?.();
@@ -294,6 +315,7 @@ const mainChatDraftOwner = createMainChatDraftOwner({
     attachmentOwner: mainChatAttachmentOwner,
     selectedItemRef: currentSelectedItemRef,
     topicIdRef: currentTopicIdRef,
+    getDefaultEmptyText: () => (chatManager?.isCanvasAutoFillActive?.() ? '{{VCPChatCanvas}}' : ''),
     autoResize: () => uiHelperFunctions?.autoResizeTextarea?.(messageInput),
     notifySendStateChanged: () => mainChatSendOwner?.update?.(),
     syncInputOptimization: () => {
@@ -427,9 +449,15 @@ if (window.VCPAttachmentEditHelper) {
         },
     });
 }
+const hasSubstantiveComposerText = () => {
+    const trimmed = messageInput.value.trim();
+    if (!trimmed) return false;
+    if (chatManager?.isCanvasAutoFillActive?.() && trimmed === '{{VCPChatCanvas}}') return false;
+    return true;
+};
 const mainChatSendOwner = createMainChatSendOwner({
     hasDraft: () => ['agent', 'group'].includes(currentSelectedItemRef.get()?.type)
-        && Boolean(messageInput.value.trim() || mainChatAttachmentOwner.ref.get().length),
+        && Boolean(hasSubstantiveComposerText() || mainChatAttachmentOwner.ref.get().length),
     button: sendMessageBtn,
     inputElement: messageInput,
     messagesRoot: chatMessagesDiv,
@@ -614,15 +642,21 @@ function createOwnedInternalChatRenderer({ root, mode = 'readonly', handleSendMe
         interruptHandler: null,
         messageCommands: {
             handleSendMessage,
-            removeAttachmentFromMessage: async (messageId, attachmentIndex) => {
+            removeAttachmentFromMessage: async (messageId, attachmentIndex, clientEditUid = null) => {
                 const selected = conversationCapability.selectedItemRef.get();
                 const topicId = conversationCapability.topicIdRef.get();
                 const history = conversationCapability.historyRef.get();
                 if (!selected?.id || !topicId || !Array.isArray(history)) return;
                 const msg = history.find(m => m.id === messageId);
-                const attToRemove = msg?.attachments?.[attachmentIndex];
+                if (!Array.isArray(msg?.attachments)) return;
+                const byUidIdx = clientEditUid
+                    ? msg.attachments.findIndex(a => (a?._clientEditUid || a?._fileManagerData?._clientEditUid) === clientEditUid)
+                    : -1;
+                const resolvedSlot = byUidIdx >= 0 ? byUidIdx : attachmentIndex;
+                const attToRemove = msg.attachments[resolvedSlot];
                 if (!attToRemove) return;
-                const identity = attToRemove._clientEditUid || attToRemove.id || attToRemove.src || attToRemove.internalPath || attToRemove.name;
+                const targetUid = clientEditUid || attToRemove._clientEditUid || attToRemove._fileManagerData?._clientEditUid || '';
+                const fallbackIdentity = attToRemove.src || attToRemove.internalPath || attToRemove.id || attToRemove.name;
                 const commit = await historyMutationAuthority.mutate({
                     itemId: selected.id,
                     itemType: selected.type || 'agent',
@@ -631,9 +665,19 @@ function createOwnedInternalChatRenderer({ root, mode = 'readonly', handleSendMe
                 }, latest => latest.map(item => {
                     if (item.id !== messageId || !Array.isArray(item.attachments)) return item;
                     const nextAttachments = [...item.attachments];
-                    let idx = nextAttachments.findIndex(att =>
-                        (att._clientEditUid || att.id || att.src || att.internalPath || att.name) === identity);
-                    if (idx < 0 && attachmentIndex >= 0 && attachmentIndex < nextAttachments.length) idx = attachmentIndex;
+                    let idx = targetUid
+                        ? nextAttachments.findIndex(att => (att?._clientEditUid || att?._fileManagerData?._clientEditUid) === targetUid)
+                        : -1;
+                    if (idx < 0 && resolvedSlot >= 0 && resolvedSlot < nextAttachments.length) {
+                        const cand = nextAttachments[resolvedSlot];
+                        if ((cand?.src || cand?.internalPath || cand?.id || cand?.name) === fallbackIdentity) {
+                            idx = resolvedSlot;
+                        }
+                    }
+                    if (idx < 0) {
+                        idx = nextAttachments.findIndex(att =>
+                            (att?.src || att?.internalPath || att?.id || att?.name) === fallbackIdentity);
+                    }
                     if (idx < 0) return item;
                     nextAttachments.splice(idx, 1);
                     return { ...item, attachments: nextAttachments };
@@ -646,16 +690,22 @@ function createOwnedInternalChatRenderer({ root, mode = 'readonly', handleSendMe
                 await renderer.updateMessageUI?.(messageId, updated);
                 surfaceFeedback.showToastNotification?.('附件已移除', 'success');
             },
-            toggleAttachmentVisibilityInMessage: async (messageId, attachmentIndex, targetHidden = null) => {
+            toggleAttachmentVisibilityInMessage: async (messageId, attachmentIndex, targetHidden = null, clientEditUid = null) => {
                 const selected = conversationCapability.selectedItemRef.get();
                 const topicId = conversationCapability.topicIdRef.get();
                 const history = conversationCapability.historyRef.get();
                 if (!selected?.id || !topicId || !Array.isArray(history)) return { success: false, error: '会话状态不可用' };
                 const msg = history.find(m => m.id === messageId);
-                const targetAtt = msg?.attachments?.[attachmentIndex];
+                if (!Array.isArray(msg?.attachments)) return { success: false, error: '未找到目标附件' };
+                const byUidIdx = clientEditUid
+                    ? msg.attachments.findIndex(a => (a?._clientEditUid || a?._fileManagerData?._clientEditUid) === clientEditUid)
+                    : -1;
+                const resolvedSlot = byUidIdx >= 0 ? byUidIdx : attachmentIndex;
+                const targetAtt = msg.attachments[resolvedSlot];
                 if (!targetAtt) return { success: false, error: '未找到目标附件' };
                 const nextHidden = typeof targetHidden === 'boolean' ? targetHidden : targetAtt.hiddenInContext !== true;
-                const identity = targetAtt._clientEditUid || targetAtt.id || targetAtt.src || targetAtt.internalPath || targetAtt.name;
+                const targetUid = clientEditUid || targetAtt._clientEditUid || targetAtt._fileManagerData?._clientEditUid || '';
+                const fallbackIdentity = targetAtt.src || targetAtt.internalPath || targetAtt.id || targetAtt.name;
                 const commit = await historyMutationAuthority.mutate({
                     itemId: selected.id,
                     itemType: selected.type || 'agent',
@@ -664,9 +714,19 @@ function createOwnedInternalChatRenderer({ root, mode = 'readonly', handleSendMe
                 }, latest => latest.map(item => {
                     if (item.id !== messageId || !Array.isArray(item.attachments)) return item;
                     const nextAttachments = [...item.attachments];
-                    let idx = nextAttachments.findIndex(att =>
-                        (att._clientEditUid || att.id || att.src || att.internalPath || att.name) === identity);
-                    if (idx < 0 && attachmentIndex >= 0 && attachmentIndex < nextAttachments.length) idx = attachmentIndex;
+                    let idx = targetUid
+                        ? nextAttachments.findIndex(att => (att?._clientEditUid || att?._fileManagerData?._clientEditUid) === targetUid)
+                        : -1;
+                    if (idx < 0 && resolvedSlot >= 0 && resolvedSlot < nextAttachments.length) {
+                        const cand = nextAttachments[resolvedSlot];
+                        if ((cand?.src || cand?.internalPath || cand?.id || cand?.name) === fallbackIdentity) {
+                            idx = resolvedSlot;
+                        }
+                    }
+                    if (idx < 0) {
+                        idx = nextAttachments.findIndex(att =>
+                            (att?.src || att?.internalPath || att?.id || att?.name) === fallbackIdentity);
+                    }
                     if (idx < 0) return item;
                     const patched = { ...nextAttachments[idx] };
                     if (nextHidden) patched.hiddenInContext = true;
@@ -749,6 +809,45 @@ function createOwnedInternalChatRenderer({ root, mode = 'readonly', handleSendMe
                     m.id === targetMsgId ? { ...m, attachments: updated.attachments, content: updated.content } : m));
                 await renderer.updateMessageUI?.(targetMsgId, updated);
                 return { success: true, replacedCount: changedCount, message: updated };
+            },
+            reorderAttachmentsInMessage: async (messageId, { fromIndex = -1, toIndex = -1, orderedUids = [] } = {}) => {
+                const selected = conversationCapability.selectedItemRef.get();
+                const topicId = conversationCapability.topicIdRef.get();
+                const history = conversationCapability.historyRef.get();
+                if (!selected?.id || !topicId || !Array.isArray(history) || !messageId) {
+                    return { success: false, error: '会话状态不可用' };
+                }
+                const memoryMsg = history.find(m => m.id === messageId);
+                if (!memoryMsg || !Array.isArray(memoryMsg.attachments) || memoryMsg.attachments.length < 2) {
+                    return { success: false, error: '无可调序附件' };
+                }
+                memoryMsg.attachments.forEach(att => ensureAttachmentClientEditUid(att));
+                const memoryBefore = [...memoryMsg.attachments];
+                let didChange = false;
+                const commit = await historyMutationAuthority.mutate({
+                    itemId: selected.id,
+                    itemType: selected.type || 'agent',
+                    topicId,
+                    category: 'side-chat-message-attachments',
+                }, latest => latest.map(item => {
+                    if (item.id !== messageId || !Array.isArray(item.attachments)) return item;
+                    const reconciled = seedAndReconcileMessageAttachments(
+                        item.attachments,
+                        memoryBefore,
+                        { orderedUids, fromIndex, toIndex }
+                    );
+                    if (!reconciled.changed) return item;
+                    didChange = true;
+                    return { ...item, attachments: reconciled.attachments };
+                }));
+                if (disposed) return { success: false, error: '视图已销毁' };
+                const updated = commit.history.find(m => m.id === messageId);
+                if (!updated) return { success: false, error: '消息不存在' };
+                if (didChange) {
+                    conversationCapability.historyRef.set(conversationCapability.historyRef.get().map(m =>
+                        m.id === messageId ? { ...m, attachments: updated.attachments, content: updated.content } : m));
+                }
+                return { success: true, changed: didChange, message: updated };
             },
         },
         summarizeTopicFromMessages: async () => '',
@@ -941,6 +1040,7 @@ mainChatSettingsPresentationOwner.configureStartup({
                 removeAttachmentFromMessage: (...args) => chatManager.removeAttachmentFromMessage(...args),
                 toggleAttachmentVisibilityInMessage: (...args) => chatManager.toggleAttachmentVisibilityInMessage(...args),
                 replaceAttachmentInMessage: (...args) => chatManager.replaceAttachmentInMessage(...args),
+                reorderAttachmentsInMessage: (...args) => chatManager.reorderAttachmentsInMessage(...args),
                 syncNextUiEmptyStateWithMessages: (...args) => chatManager.syncNextUiEmptyStateWithMessages(...args),
                 handleSendMessage: (...args) => chatManager.handleSendMessage(...args),
                 updateSendButtonState: mainChatSendOwner.update,
@@ -948,7 +1048,7 @@ mainChatSettingsPresentationOwner.configureStartup({
             summarizeTopicFromMessages: (messages, agentName) => {
                 if (typeof window.summarizeTopicFromMessages === 'function') return window.summarizeTopicFromMessages(messages, agentName);
                 console.error('[MessageRenderer] summarizeTopicFromMessages function not found on window scope.');
-                return `关于 "${messages.find(m => m.role === 'user')?.content.substring(0, 15) || '...'}" (备用)`;
+                return null;
             },
             handleCreateBranch: selectedMessage => chatManager?.handleCreateBranch(selectedMessage),
         };
@@ -1196,6 +1296,29 @@ mainChatSettingsPresentationOwner.configureStartup({
         }));
     }
 
+    const insertSharedText = (sharedText, append = false) => {
+        if (!messageInput || typeof sharedText !== 'string' || !sharedText) return false;
+        const draft = messageInput.value;
+        const start = !append && Number.isInteger(messageInput.selectionStart) ? messageInput.selectionStart : draft.length;
+        const end = !append && Number.isInteger(messageInput.selectionEnd) ? messageInput.selectionEnd : start;
+        const before = draft.slice(0, start);
+        const separator = !before || before.endsWith('\n\n') ? '' : before.endsWith('\n') ? '\n' : '\n\n';
+        messageInput.setRangeText(`${separator}${sharedText}`, start, end, 'end');
+        messageInput.dispatchEvent(new Event('input', { bubbles: true }));
+        messageInput.focus();
+        uiHelperFunctions?.showToastNotification?.('Loom 页面文本已加入输入框。', 'success');
+        return true;
+    };
+    const createBrowserShareDelivery = () => {
+        const item = currentSelectedItemRef.get();
+        const topicId = currentTopicIdRef.get();
+        if (!item?.id || !topicId || !['agent', 'group'].includes(item.type)) return null;
+        return text => {
+            const current = currentSelectedItemRef.get();
+            return current?.id === item.id && current.type === item.type && currentTopicIdRef.get() === topicId &&
+                insertSharedText(text, true);
+        };
+    };
     const auxiliaryEventOwner = createMainChatAuxiliaryEventOwner({
         subscriptions: {
             loomShareText: chatAPI?.onLoomShareTextToInput,
@@ -1203,21 +1326,7 @@ mainChatSettingsPresentationOwner.configureStartup({
             logMessage: chatAPI?.onVCPLogMessage,
             groupTopicUpdated: chatAPI?.onVCPGroupTopicUpdated,
         },
-        insertSharedText: (sharedText) => {
-            if (!messageInput || typeof sharedText !== 'string' || !sharedText) return;
-            const start = Number.isInteger(messageInput.selectionStart)
-                ? messageInput.selectionStart
-                : messageInput.value.length;
-            const end = Number.isInteger(messageInput.selectionEnd)
-                ? messageInput.selectionEnd
-                : start;
-            const separator = start > 0 && !messageInput.value.slice(0, start).endsWith('\n') ? '\n\n' : '';
-            const insertion = `${separator}${sharedText}`;
-            messageInput.setRangeText(insertion, start, end, 'end');
-            messageInput.dispatchEvent(new Event('input', { bubbles: true }));
-            messageInput.focus();
-            uiHelperFunctions?.showToastNotification?.('Loom 页面文本已加入输入框。', 'success');
-        },
+        insertSharedText: text => insertSharedText(text),
         consumeLogStatus: statusUpdate => window.notificationRenderer?.updateVCPLogStatus(statusUpdate, vcpLogConnectionStatusDiv),
         consumeLogMessage: logData => {
             if (!window.notificationRenderer) return;
@@ -1564,6 +1673,7 @@ mainChatSettingsPresentationOwner.configureStartup({
                 chatManager,
                 uiHelper: uiHelperFunctions,
                 createRenderer: createOwnedInternalChatRenderer,
+                createBrowserShareDelivery,
                 settingsRef: mainChatSettingsOwner.ref,
                 selectedItemRef: currentSelectedItemRef,
                 topicIdRef: currentTopicIdRef,

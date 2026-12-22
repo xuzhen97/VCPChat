@@ -94,10 +94,25 @@ pub(crate) fn run_with_io<R: io::BufRead, W: io::Write + Send>(
     std::thread::scope(|scope| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let writer = scope.spawn(move || -> io::Result<()> {
             while let Ok((id, method, params)) = writer_rx.recv() {
+                if method == "internal.cacheDiffSymbols" {
+                    if let Some(arr) = params.get("entries").and_then(Value::as_array) {
+                        let pairs: Vec<(String, String)> = arr
+                            .iter()
+                            .filter_map(|item| {
+                                let k = item.get(0)?.as_str()?.to_string();
+                                let v = item.get(1)?.as_str()?.to_string();
+                                Some((k, v))
+                            })
+                            .collect();
+                        let _ = store.persist_diff_symbol_cache(&pairs);
+                    }
+                    continue;
+                }
                 let result = match method.as_str() {
-                    "store.createProject" => store.mutate_authorized(&method, &params,
+                    "store.createProject" | "store.addMount" => store.mutate_authorized(&method, &params,
                         config.as_ref().map(|config| config.allowed_roots.as_slice())),
-                    "store.registerWorkTopic" | "store.recordBatch" | "store.updateProject"
+                    "store.registerWorkTopic" | "store.removeMount"
+                        | "store.recordBatch" | "store.updateProject"
                         | "store.addTodos" | "store.updateTodo" | "store.removeTodo"
                         | "store.softDeleteProjects" | "store.restoreProjects" | "store.purgeProjects"
                         => store.mutate(&method, &params),
@@ -139,7 +154,12 @@ pub(crate) fn run_with_io<R: io::BufRead, W: io::Write + Send>(
         });
 
         let index_worker = scope.spawn(move || -> io::Result<()> {
-            let mut state = crate::State { parser: Parser::new(), cache: index_cache };
+            let mut state = crate::State {
+                parser: Parser::new(),
+                cache: index_cache,
+                slice_cache: crate::field_slice::SliceDocCache::default(),
+                unit_cache: crate::code_unit::CodeUnitCache::default(),
+            };
             let should_stop = {
                 let q = Arc::clone(&index_worker_queued);
                 move || q.load(Ordering::SeqCst) > 0
@@ -149,7 +169,7 @@ pub(crate) fn run_with_io<R: io::BufRead, W: io::Write + Send>(
                     match index_rx.try_recv() {
                         Ok(task) => task,
                         Err(TryRecvError::Empty) => {
-                            drain_invalidations(&index_invalidations, &mut state.cache);
+                            drain_invalidations(&index_invalidations, &mut state.cache, &mut state.slice_cache, &mut state.unit_cache);
                             if catch_unwind(AssertUnwindSafe(|| {
                                 state.cache.step_pending(crate::PENDING_BATCH_BYTES, &should_stop)
                             }))
@@ -169,7 +189,7 @@ pub(crate) fn run_with_io<R: io::BufRead, W: io::Write + Send>(
                 };
                 index_worker_queued.fetch_sub(1, Ordering::SeqCst);
                 let (id, method, params) = task;
-                drain_invalidations(&index_invalidations, &mut state.cache);
+                drain_invalidations(&index_invalidations, &mut state.cache, &mut state.slice_cache, &mut state.unit_cache);
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
                     crate::handle_index_rpc(&mut state, &method, &params)
                 }));
@@ -189,6 +209,7 @@ pub(crate) fn run_with_io<R: io::BufRead, W: io::Write + Send>(
 
         let mut readers = Vec::with_capacity(budget.max_read_concurrency);
         for _ in 0..budget.max_read_concurrency {
+            let reader_cache_tx = writer_tx.clone();
             readers.push(scope.spawn(move || -> io::Result<()> {
                 loop {
                     let task = {
@@ -196,7 +217,7 @@ pub(crate) fn run_with_io<R: io::BufRead, W: io::Write + Send>(
                         guard.recv()
                     };
                     let Ok((id, method, params)) = task else { break; };
-                    let response = match reads_ref.query(&method, &params) {
+                    let response = match reads_ref.query_with_cache_sink(&method, &params, Some(&reader_cache_tx)) {
                         Ok(result) => json!({"id":id,"ok":true,"result":result}),
                         Err(error) => json!({"id":id,"ok":false,"error":{"code":"STORE_ERROR","message":error.to_string()}}),
                     };
@@ -268,12 +289,12 @@ pub(crate) fn run_with_io<R: io::BufRead, W: io::Write + Send>(
         }
 
         drop(read_tx);
-        drop(writer_tx);
-        drop(index_tx);
-        writer.join().map_err(|_| io::Error::other("writer worker panicked"))??;
         for reader in readers {
             reader.join().map_err(|_| io::Error::other("read worker panicked"))??;
         }
+        drop(writer_tx);
+        drop(index_tx);
+        writer.join().map_err(|_| io::Error::other("writer worker panicked"))??;
         index_worker.join().map_err(|_| io::Error::other("index worker panicked"))??;
         if let Some(id) = shutdown_id {
             send_frame(&output, &json!({"id":id,"ok":true,"result":{"bye":true}}))?;
@@ -287,7 +308,11 @@ fn send_frame<W: io::Write>(output: &Mutex<W>, value: &Value) -> io::Result<()> 
     transport::write_frame(&mut *guard, value)
 }
 
-fn drain_invalidations(queue: &Mutex<Vec<PathBuf>>, cache: &mut Cache) {
+fn drain_invalidations(
+    queue: &Mutex<Vec<PathBuf>>,
+    cache: &mut Cache,
+    slice_cache: &mut crate::field_slice::SliceDocCache,
+unit_cache: &mut crate::code_unit::CodeUnitCache) {
     let paths = {
         let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_empty() {
@@ -296,6 +321,8 @@ fn drain_invalidations(queue: &Mutex<Vec<PathBuf>>, cache: &mut Cache) {
         std::mem::take(&mut *guard)
     };
     cache.invalidate_paths(&paths);
+    slice_cache.invalidate_paths(&paths);
+    unit_cache.invalidate_paths(&paths);
 }
 
 fn collect_written_paths(store: &Store, params: &Value, result: &Value) -> Vec<PathBuf> {
@@ -373,7 +400,7 @@ fn collect_written_paths(store: &Store, params: &Value, result: &Value) -> Vec<P
 /// `store.` is a pure read and may use the bounded read-only pool.
 fn is_mutation(method: &str) -> bool {
     matches!(method,
-        "store.createProject" | "store.registerWorkTopic" | "store.recordBatch" | "store.updateProject"
+        "store.createProject" | "store.registerWorkTopic" | "store.addMount" | "store.removeMount" | "store.recordBatch" | "store.updateProject"
         | "store.addTodos" | "store.updateTodo" | "store.removeTodo"
         | "store.softDeleteProjects" | "store.restoreProjects" | "store.purgeProjects"
         | "edit.execute" | "edit.resolve" | "file.execute")
@@ -416,18 +443,51 @@ impl ReadPool {
     }
 
     /// Run one pure read on a pooled read-only connection.
+    #[allow(dead_code)]
     fn query(&self, method: &str, params: &Value) -> crate::storage::Result<Value> {
+        self.query_with_cache_sink(method, params, None)
+    }
+
+    fn query_with_cache_sink(
+        &self,
+        method: &str,
+        params: &Value,
+        cache_sink: Option<&std::sync::mpsc::SyncSender<(Value, String, Value)>>,
+    ) -> crate::storage::Result<Value> {
         let _slot = self.enter()?;
         let idle = self.idle.lock().unwrap_or_else(|error| error.into_inner()).pop();
         let connection = match idle {
             Some(connection) => connection,
             None => Store::open_read_only(&self.path)?,
         };
-        let outcome = Store::query_with_connection(&connection, method, params);
-        // A connection that failed is dropped instead of recycled.
-        if outcome.is_ok() {
-            self.idle.lock().unwrap_or_else(|error| error.into_inner()).push(connection);
-        }
+        let outcome = if method == "store.nodeDiffSymbols" {
+            let res = crate::diff_symbols::query_node_diff_symbols(&connection, params);
+            if res.is_ok() {
+                self.idle.lock().unwrap_or_else(|error| error.into_inner()).push(connection);
+            }
+            match res {
+                Ok((val, new_cache_rows)) => {
+                    if !new_cache_rows.is_empty() {
+                        if let Some(tx) = cache_sink {
+                            let _ = tx.try_send((
+                                Value::Null,
+                                "internal.cacheDiffSymbols".to_string(),
+                                json!({ "entries": new_cache_rows }),
+                            ));
+                        }
+                    }
+                    Ok(val)
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            let res = Store::query_with_connection(&connection, method, params);
+            // A connection that failed is dropped instead of recycled.
+            if res.is_ok() {
+                self.idle.lock().unwrap_or_else(|error| error.into_inner()).push(connection);
+            }
+            res
+        };
         self.stats.completed_read_queries.fetch_add(1, Ordering::SeqCst);
         outcome
     }

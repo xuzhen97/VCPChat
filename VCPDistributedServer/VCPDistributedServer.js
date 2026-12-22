@@ -10,7 +10,8 @@ const os = require('os');
 const mime = require('mime-types');
 const chokidar = require('chokidar');
  // const { ipcMain } = require('electron'); // This was incorrect. ipcMain should be injected.
- const pluginManager = require('./Plugin.js');
+const pluginManager = require('./Plugin.js');
+const { ensureEnvFileSync } = require('./shared/envBootstrap.js');
 const GENERATED_LISTS_CONFIG_PATH = path.join(__dirname, '..', 'AppData', 'generated_lists', 'config.env');
 const MUSIC_PLAYLIST_FILE_PATH = path.join(__dirname, '..', 'AppData', 'songlist.json');
 
@@ -133,10 +134,12 @@ class DistributedServer {
         if (this.stopped) return;
         console.log(`[${this.serverName}] Initializing...`);
 
-        // Load server-specific config
-        const serverConfigPath = path.join(__dirname, 'config.env');
+        // Load server-specific config (bootstrap from config.env.example on first run)
+        const { activePath: serverConfigPath } = ensureEnvFileSync(__dirname, {
+            pairs: [['config.env', 'config.env.example']],
+        });
         try {
-            if (fsSync.existsSync(serverConfigPath)) {
+            if (serverConfigPath && fsSync.existsSync(serverConfigPath)) {
                 const serverEnv = dotenv.parse(fsSync.readFileSync(serverConfigPath));
                 if (serverEnv.ServerName && serverEnv.ServerName.trim()) {
                     this.serverName = serverEnv.ServerName.trim();
@@ -182,6 +185,7 @@ class DistributedServer {
 
             // 注入端口到插件管理器，用于构造回调 URL
             pluginManager.setServerPort(this.port);
+            require('./forgeGateway')(this.app, pluginManager, this.workspaceService);
 
             // 注册异步插件回调接口
             this.app.post('/plugin/callback', (req, res) => {

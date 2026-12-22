@@ -84,6 +84,17 @@ test('constraints removed from schemas are still enforced at runtime', () => {
         ['pf_edit_code', { projectId: 'p1', path: 'a.js', reason: 'x', edits: [{ replace: 'b' }] }, /\/edits\/0 must specify/],
         ['pf_edit_code', { projectId: 'p1', path: 'a.js', reason: 'x', edits: [{ op: 'replace', content: 'b' }] }, /\/edits\/0 must specify/],
         ['pf_edit_code', { projectId: 'p1', path: 'a.js', reason: 'x', edits: [{ target: 'a', replace: 'b' }], target: 'c', replace: 'd' }, /cannot mix edits array/],
+        ['pf_edit_code', { path: 'a.js', reason: 'x', target: 'a', replace: 'b' }, /\/projectId is required unless capsuleId/],
+        ['pf_edit_code', { projectId: 'p1', path: 'a.js', reason: 'x', target: 'a', replace: 'b', draftRevision: 1 }, /\/draftRevision requires capsuleId/],
+        ['pf_edit_code', { capsuleId: 'cap_d_1', reason: 'x', draftEdits: [{}] }, /\/draftEdits\/0 must specify/],
+        ['pf_create_file', { path: 'a.js', content: 'x', reason: 'r' }, /must specify projectId/],
+        ['pf_create_file', { projectId: 'p1', path: 'a.js', content: 'x', reason: 'r', acceptFix: true }, /\/acceptFix requires capsuleId/],
+        ['pf_read_code', { path: 'a.js' }, /\/projectId is required unless capsuleId/],
+        ['pf_read_code', { projectId: 'p1', path: 'a.js', slot: 1 }, /\/slot requires capsuleId/],
+        ['pf_read_code', { capsuleId: 'cap_d_1', path: 'a.js' }, /cannot mix capsuleId/],
+        ['pf_query', { projectId: 'p1', code: 'return 1;', commit: true }, /commit=true requires reason/],
+        ['pf_query', { projectId: 'p1', code: 'return 1;', commit: true, reason: 'x', scope: 'workspace' }, /only supports scope="project"/],
+        ['pf_mount_repo', { projectId: 'p1', alias: '@SELF', workspace: 'tb' }, /reserved alias "self"/],
     ]) {
         assert.throws(() => validateArguments(name, args), pattern, `${name} ${JSON.stringify(args)}`);
     }
@@ -94,6 +105,16 @@ test('constraints removed from schemas are still enforced at runtime', () => {
     validateArguments('pf_eval_symbol', { projectId: 'p1', path: 'a.py#f', args: '[{"nested":1}]', kwargs: '{"limit":5}' });
     validateArguments('pf_edit_code', { projectId: 'p1', path: 'a.js#f', reason: 'x', content: 'function f() {}' });
     validateArguments('pf_edit_code', { projectId: 'p1', path: 'a.js#f', reason: 'x', op: 'delete' });
+    validateArguments('pf_edit_code', { capsuleId: 'cap_123', reason: 'commit without projectId' });
+    validateArguments('pf_edit_code', { capsuleId: 'cap_d_123', reason: 'patch draft', draftRevision: 1, draftEdits: [{ slot: 1, target: 'a', replace: 'b' }], fixes: [{ index: 1, target: 'c' }] });
+    validateArguments('pf_create_file', { capsuleId: 'cap_d_123', overwrite: true, reason: 'overwrite from draft' });
+    validateArguments('pf_read_code', { capsuleId: 'cap_d_123', slot: 1, lines: '1-20' });
+    validateArguments('pf_query', { projectId: 'p1', code: 'return 1;', format: 'compact', commit: false, reason: 'preview reason', todo: 1, operationId: 'op-1' });
+    validateArguments('pf_trace', { projectId: 'p1', target: 'file:a.js', traceMode: 'static' });
+    validateArguments('pf_mount_repo', { projectId: 'p1', alias: '@tb', workspace: 'vcptoolbox', dir: 'Plugin' });
+    validateArguments('pf_list_mounts', { projectId: 'p1' });
+    validateArguments('pf_remove_mount', { projectId: 'p1', alias: 'tb' });
+    validateArguments('pf_federated_impact', { projectId: 'p1', changedPaths: ['a.js'], maxHits: 30 });
     assert.throws(() => validateArguments(reply, { mode: 'new_topic', sourceTopicId: 's', senderName: 'Kerr', message: 'x' }), /requires targetAgent/);
     assert.throws(() => validateArguments(reply, { topicId: 't', senderName: 'Kerr', message: 'x', topicName: 'n' }), /not allowed/);
 });
@@ -113,7 +134,8 @@ test('schemas reject VCP fields, unknown edits and incorrect types', () => {
     validateArguments('pf_update_todos', { projectId: 'p1', done: [1, 2] });
     validateArguments('pf_eval_symbol', { projectId: 'p1', path: 'a.rs#test', target: 'lib' });
     validateArguments('pf_query', { projectId: 'p1', code: 'return 42;', timeoutMs: 30000 });
-    validateArguments('pf_bash', { projectId: 'p1', script: 'pwd', workdir: '.', timeoutMs: 110000, maxBytes: 1024 });
+    validateArguments('pf_bash', { projectId: 'p1', script: 'pwd', workdir: '.', timeoutMs: 175000, maxBytes: 1024 });
+    assert.throws(() => validateArguments('pf_bash', { projectId: 'p1', script: 'pwd', timeoutMs: 175001 }), /timeoutMs/);
     assert.throws(() => validateArguments('pf_query', { projectId: 'p1', code: ' ', timeoutMs: 30001 }));
     assert.throws(() => validateArguments('pf_bash', { projectId: 'p1', script: 'pwd', allowBash: true }));
     assert.throws(() => validateArguments('pf_bash', { projectId: 'p1', script: 'pwd', maxBytes: 1024 * 1024 + 1 }));
@@ -129,7 +151,7 @@ test('schemas reject VCP fields, unknown edits and incorrect types', () => {
 
 test('topic schemas enforce strict fields, reply/dispatch modes and reject river/unknowns', () => {
     const byName = new Map(topicTools.map(tool => [tool.name, tool]));
-    assert.equal(topicTools.length, 13);
+    assert.equal(topicTools.length, 18);
     for (const tool of topicTools) {
         assert.throws(() => validateArguments(tool, { unknown: true }));
         assert.throws(() => validateArguments(tool, { river: 'last:5' }));
@@ -177,22 +199,22 @@ test('MCP media conversion avoids duplicating snapshots or fetching URLs', () =>
     assert.equal(convertResult({ content: [], details: { command: 'CreateFile', status: 'conflict' } }).isError, true);
     assert.equal(convertResult({ content: [], details: { command: 'EditCode', status: 'ambiguous' } }).isError, undefined);
     assert.deepEqual(convertResult({ content: [], details: { command: 'EvalSymbol', status: 'returned', value: 3 } }).structuredContent.value, 3);
+    assert.equal(convertResult({ content: [{ type: 'text', text: 'failed' }], details: { command: 'Query', intent: 'commit', committed: false, commitError: 'planningRejected: no match', commit: { status: 'error' }, value: { ok: false } } }).isError, true);
+    assert.equal(convertResult({ content: [{ type: 'text', text: 'skipped' }], details: { command: 'Query', intent: 'commit', committed: false, stagedCount: 0, value: { stop: true } } }).isError, undefined);
+    assert.equal(convertResult({ content: [{ type: 'text', text: 'preview' }], details: { command: 'Query', intent: 'preview', capsuleError: 'anchor mismatch', value: { ok: true } } }).isError, undefined);
 });
 
-test('direct service adapter filters dangerous and topic tools by default and never retries failures', async () => {
+test('proxy filters disabled tools and never retries writes', async t => {
     let calls = 0;
-    let options;
-    const bridge = createBridge({ workspaces: [], dbPath: 'test', maid: 'Kerr' }, {
-        initialize(value) { options = value; },
-        async processToolCall(args) { calls++; assert.equal(args.maid, 'Kerr'); assert.equal(args.command, 'ListWorkspaces'); throw Object.assign(new Error('unknown outcome'), { code: 'OUTCOME_UNKNOWN', operationId: 'op1' }); },
-        async cleanup() {},
-    });
-    assert.equal(options.workspaceService.list().length, 0);
-    assert.equal(options.config.BASH_ENABLED, false);
+    t.mock.method(global,'fetch',async () => { calls++; throw new Error('OUTCOME_UNKNOWN'); });
+    const bridge = createBridge({port:1});
+    assert.equal((await bridge.call('pf_list_workspaces',{})).isError,true);
+    assert.equal((await bridge.call('pf_list_workspaces',{agent:'x',maid:'y'})).isError,true);
+    assert.equal(calls,0);
     assert(!bridge.listTools().some(tool => ['pf_eval_symbol', 'pf_purge_projects', 'pf_bash'].includes(tool.name)));
     assert(!bridge.listTools().some(tool => tool.name.startsWith('ts_') || tool.name.startsWith('tm_')));
     assert.equal(bridge.listTools().find(tool => tool.name === 'pf_query').annotations.readOnlyHint, true);
-    const reply = await bridge.call('pf_list_workspaces', {});
+    const reply = await bridge.call('pf_list_workspaces', {agent:'Kerr'});
     assert.equal(reply.isError, true);
     assert.match(reply.content[0].text, /OUTCOME_UNKNOWN/);
     assert.equal(calls, 1);
@@ -207,53 +229,88 @@ test('direct service adapter filters dangerous and topic tools by default and ne
     await bridge.close();
 });
 
-test('loadConfig validates enableTopic, vcpUrl and uses only the dedicated tool key', async t => {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pf-topic-cfg-'));
-    const filename = path.join(root, 'config.json');
-    const previousEnv = { VCP_TOOL_KEY: process.env.VCP_TOOL_KEY, VCP_API_KEY: process.env.VCP_API_KEY };
-    t.after(async () => {
-        for (const [key, value] of Object.entries(previousEnv)) {
-            if (value === undefined) delete process.env[key];
-            else process.env[key] = value;
-        }
-        await fs.rm(root, { recursive: true, force: true });
-    });
-    delete process.env.VCP_TOOL_KEY;
-    process.env.VCP_API_KEY = 'old-api-key';
-
-    const base = { workspaces: [{ id: 'w1', alias: 'w1', path: root }] };
-    await fs.writeFile(filename, JSON.stringify(base));
-    const offline = loadConfig(filename);
-    assert.equal(offline.enableTopic, false);
-    assert.equal(offline.vcpUrl, 'http://127.0.0.1:6005');
-
-    await fs.writeFile(filename, JSON.stringify({ ...base, enableTopic: 'true' }));
-    assert.throws(() => loadConfig(filename), /enableTopic must be boolean/);
-
-    await fs.writeFile(filename, JSON.stringify({ ...base, enableTopic: true }));
-    assert.throws(() => loadConfig(filename), /enableTopic requires vcpToolKey or VCP_TOOL_KEY/);
-
-    process.env.VCP_TOOL_KEY = 'env-tool-key';
-    const fromEnv = loadConfig(filename);
-    assert.equal(fromEnv.enableTopic, true);
-    assert.equal(fromEnv.vcpToolKey, 'env-tool-key');
-
-    await fs.writeFile(filename, JSON.stringify({ ...base, enableTopic: true, vcpUrl: 'http://127.0.0.1:6005///', vcpToolKey: 'cfg-key' }));
-    const explicit = loadConfig(filename);
-    assert.equal(explicit.vcpUrl, 'http://127.0.0.1:6005');
-    assert.equal(explicit.vcpToolKey, 'cfg-key');
-
-    for (const badUrl of ['ftp://127.0.0.1:6005', 'http://user:pass@127.0.0.1:6005', 'http://127.0.0.1:6005?x=1']) {
-        await fs.writeFile(filename, JSON.stringify({ ...base, vcpUrl: badUrl }));
-        assert.throws(() => loadConfig(filename), /vcpUrl/);
+test('legacy private db and workspace settings are rejected', async t => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(),'pf-config-'));
+    t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+    const file = path.join(dir,'cfg.json');
+    for (const k of ['dbPath','workspaces','binaryPath','maid']) {
+        await fs.writeFile(file,JSON.stringify({port:1234,[k]:'bad'}));
+        assert.throws(()=>loadConfig(file),/invalid config/);
     }
-
-    await fs.writeFile(filename, JSON.stringify({ ...base, topicReadMode: 'invalid' }));
-    assert.throws(() => loadConfig(filename), /topicReadMode/);
-    await fs.writeFile(filename, JSON.stringify({ ...base, vcpAppDataPath: 'relative/path' }));
-    assert.throws(() => loadConfig(filename), /vcpAppDataPath must be absolute/);
 });
 
+test('bridge config token field and forgeGateway plugin config.env hot fallback work without OS env', async t => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(),'pf-native-cfg-'));
+    t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+    const cfgFile = path.join(dir,'cfg.json');
+    const prevEnvToken = process.env.PROJECTFORGE_MCP_TOKEN;
+    const prevEnvEval = process.env.PROJECTFORGE_MCP_EVALSYMBOL;
+    delete process.env.PROJECTFORGE_MCP_TOKEN;
+    delete process.env.PROJECTFORGE_MCP_EVALSYMBOL;
+    t.after(() => {
+        if (prevEnvToken === undefined) delete process.env.PROJECTFORGE_MCP_TOKEN; else process.env.PROJECTFORGE_MCP_TOKEN = prevEnvToken;
+        if (prevEnvEval === undefined) delete process.env.PROJECTFORGE_MCP_EVALSYMBOL; else process.env.PROJECTFORGE_MCP_EVALSYMBOL = prevEnvEval;
+    });
+
+    const strongToken = 'f'.repeat(64);
+    await fs.writeFile(cfgFile, JSON.stringify({ port: 5974, token: strongToken, enableEval: true }));
+    assert.equal(loadConfig(cfgFile).token, strongToken);
+    await fs.writeFile(cfgFile, JSON.stringify({ port: 5974, token: 12345 }));
+    assert.throws(() => loadConfig(cfgFile), /invalid config/);
+    await fs.writeFile(cfgFile, JSON.stringify({ port: 5974, token: 'too-short' }));
+    assert.throws(() => loadConfig(cfgFile), /32\+ chars/);
+
+    const calls = [];
+    const manager = {
+        getPlugin: name => name === 'ProjectForge' ? { basePath: dir } : undefined,
+        async processToolCall(plugin, args, ctx) {
+            calls.push({ plugin, args, ctx });
+            return { content: [{ type: 'text', text: 'eval-ok' }], details: { command: args.command, status: 'returned' } };
+        },
+    };
+    const app = require('express')();
+    app.use(require('express').json());
+    require('../../../forgeGateway')(app, manager, { list: () => [], getActiveWorkspaceId: () => '' });
+    const host = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+    t.after(() => new Promise(resolve => host.close(resolve)));
+    const url = `http://127.0.0.1:${host.address().port}/projectforge/mcp`;
+
+    // 1. Before config.env defines token -> 404
+    const res404 = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${strongToken}` },
+        body: JSON.stringify({ name: 'pf_list_workspaces', args: { maid: 'TestMaid' } }),
+    });
+    assert.equal(res404.status, 404);
+
+    // 2. Write config.env on disk -> hot-activates token (200/403) without restarting host
+    await fs.writeFile(path.join(dir, 'config.env'), `PROJECTFORGE_MCP_TOKEN=${strongToken}\nPROJECTFORGE_MCP_EVALSYMBOL=false\n`);
+    const res403 = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer wrong' },
+        body: JSON.stringify({ name: 'pf_list_workspaces', args: { maid: 'TestMaid' } }),
+    });
+    assert.equal(res403.status, 403);
+
+    const resEvalDisabled = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${strongToken}` },
+        body: JSON.stringify({ name: 'pf_eval_symbol', args: { maid: 'TestMaid', projectId: 'p1', path: 'a.js#fn' } }),
+    });
+    assert.equal(resEvalDisabled.status, 400);
+
+    // 3. Toggle PROJECTFORGE_MCP_EVALSYMBOL=true in config.env -> hot-enables command immediately
+    await fs.writeFile(path.join(dir, 'config.env'), `PROJECTFORGE_MCP_TOKEN=${strongToken}\nPROJECTFORGE_MCP_EVALSYMBOL=true\n`);
+    const resEvalOk = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${strongToken}` },
+        body: JSON.stringify({ name: 'pf_eval_symbol', args: { maid: 'TestMaid', projectId: 'p1', path: 'a.js#fn' } }),
+    });
+    assert.equal(resEvalOk.status, 200);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].args.maid, 'TestMaid');
+    assert.equal(calls[0].args.command, 'EvalSymbol');
+});
 test('opt-in topic tools send ESCAPE blocks with Bearer auth and map 500 plugin_error to isError', async t => {
     const requests = [];
     let nextReply = { status: 200, body: { agents: [{ id: 'Kerr_1', name: 'Kerr', type: 'agent' }], total: 1 } };
@@ -343,20 +400,26 @@ test('opt-in topic tools send ESCAPE blocks with Bearer auth and map 500 plugin_
 test('real stdio MCP lifecycle, Query, opt-in Bash and native edit/rollback', { timeout: 60000 }, async t => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pf-mcp-'));
     const filename = path.join(root, 'config.json');
-    const config = { workspaces: [{ id: 'test', alias: 'test', path: root }], dbPath: path.join(root, 'state.db'), maid: 'MCPTest' };
-    await fs.writeFile(filename, JSON.stringify(config));
-    assert.equal(loadConfig(filename).enableBash, false);
-    await fs.writeFile(filename, JSON.stringify({ ...config, enableBash: 'true' }));
-    assert.throws(() => loadConfig(filename), /enableBash must be boolean/);
-    await fs.writeFile(filename, JSON.stringify({ ...config, enableBash: true }));
-    assert.equal(loadConfig(filename).enableBash, true);
-    const transport = new StdioClientTransport({ command: process.execPath, args: [path.join(__dirname, 'server.cjs'), '--config', filename], stderr: 'pipe' });
+    const service = require('../ProjectForgeService');
+    const ws = { list:()=>[{id:'test',alias:'test',path:root,enabled:true}], getActiveWorkspaceId:()=> 'test' };
+    const app = require('express')();
+    app.use(require('express').json());
+    const token = require('node:crypto').randomUUID();
+    const prev = process.env.PROJECTFORGE_MCP_BASH;
+    process.env.PROJECTFORGE_MCP_BASH = 'true';
+    service.initialize({config:{PROJECTFORGE_DB_PATH:path.join(root,'state.db'),BASH_ENABLED:true},workspaceService:ws});
+    require('../../../forgeGateway')(app,{processToolCall:(_,a,c)=>service.processToolCall(a,c)},ws,token);
+    const host = await new Promise(resolve=>{const s=app.listen(0,'127.0.0.1',()=>resolve(s));});
+    await fs.writeFile(filename,JSON.stringify({port:host.address().port,enableBash:true}));
+    const transport = new StdioClientTransport({ command:process.execPath, args:[path.join(__dirname,'server.cjs'),'--config',filename], env:{PROJECTFORGE_MCP_TOKEN:token}, stderr:'pipe' });
     let stderr = '';
     transport.stderr?.on('data', chunk => { stderr += chunk; });
     const client = new Client({ name: 'bridge-test', version: '1.0.0' });
     try {
         await client.connect(transport);
-        assert.match(client.getInstructions(), /No VCPToolCall/);
+        assert.match(client.getInstructions(), /maid/);
+        const send = client.callTool.bind(client);
+        client.callTool = ({name,arguments:args}) => send({name,arguments:{...args,valet:'MCPTest'}});
         const listed = await client.listTools();
         assert.equal(listed.tools.length, tools.length - 2 + 1);
         assert(listed.tools.some(tool => tool.name === 'pf_search'));
@@ -386,7 +449,7 @@ test('real stdio MCP lifecycle, Query, opt-in Bash and native edit/rollback', { 
         const badQuery = await client.callTool({ name: 'pf_query', arguments: { projectId, code: 'throw new Error("query fixture");' } });
         assert.equal(badQuery.isError, true);
         await t.test('Bash returns exit code and streams over stdio', async t => {
-            const run = script => client.callTool({ name: 'pf_bash', arguments: { projectId, script } });
+            const run = script => client.callTool({ name: 'pf_bash', arguments: { projectId, script, timeoutMs: 175000 } });
             const bash = await run('printf "%s" "bash fixture"; printf "%s" "diagnostic" >&2');
             if (bash.structuredContent?.error?.code === 'BASH_NOT_FOUND') {
                 assert.equal(bash.isError, true);
@@ -417,7 +480,7 @@ test('real stdio MCP lifecycle, Query, opt-in Bash and native edit/rollback', { 
         assert.equal(invalid.isError, true);
         assert.equal(await fs.stat(path.join(root, 'escape.js')).catch(() => null), null);
     } catch (error) { error.message += `\nServer stderr: ${stderr}`; throw error; }
-    finally { await client.close(); await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+    finally { await client.close(); host.close(); await service.cleanup(); if (prev === undefined) delete process.env.PROJECTFORGE_MCP_BASH; else process.env.PROJECTFORGE_MCP_BASH = prev; await fs.rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100}); }
 });
 
 test('local TopicMemo progressive disclosure, code protection and V2 river quote round-trip', async t => {
@@ -660,4 +723,314 @@ test('TopicMemo red-team boundaries: bare generics, UTF-16 surrogates, isThinkin
     assert(remoteCalls[0].includes('TopicMemo'));
     assert(remoteCalls[1].includes('VCP_TOPIC_RIVER_V2'));
     assert(remoteCalls[1].includes('远端第2楼'));
+});
+
+test('V5 full-stack stdio MCP closed loop: structural query, dual-track capsules without projectId, fixes/draftEdits rescue, 16KiB envelope, and federated multi-repo boundaries', { timeout: 90000 }, async () => {
+    const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pf-mcp-v5-'));
+    const mainRoot = path.join(baseDir, 'main-ws');
+    const peerRoot = path.join(baseDir, 'peer-ws');
+    await fs.mkdir(mainRoot, { recursive: true });
+    await fs.mkdir(peerRoot, { recursive: true });
+    await fs.writeFile(
+        path.join(peerRoot, 'client.js'),
+        "export async function syncPeer(payload) {\n  return fetch('/api/v5/sync', { method: 'POST', body: JSON.stringify(payload) });\n}\n",
+        'utf8',
+    );
+
+    const cfgPath = path.join(baseDir, 'mcp-v5.config.json');
+    const service = require('../ProjectForgeService');
+    const ws = {
+        list: () => [
+            { id: 'ws-main', alias: 'main', path: mainRoot, enabled: true },
+            { id: 'ws-peer', alias: 'peer', path: peerRoot, enabled: true },
+        ],
+        getActiveWorkspaceId: () => 'ws-main',
+    };
+    const app = require('express')();
+    app.use(require('express').json({ limit: '4mb' }));
+    const token = 'a'.repeat(48);
+    await service.cleanup();
+    service.initialize({
+        config: { PROJECTFORGE_DB_PATH: path.join(baseDir, 'v5.db'), BASH_ENABLED: false },
+        workspaceService: ws,
+    });
+    require('../../../forgeGateway')(app, { processToolCall: (_, a, c) => service.processToolCall(a, c) }, ws, token);
+    const host = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+    await fs.writeFile(cfgPath, JSON.stringify({ port: host.address().port, token }));
+
+    const transport = new StdioClientTransport({
+        command: process.execPath,
+        args: [path.join(__dirname, 'server.cjs'), '--config', cfgPath],
+        stderr: 'pipe',
+    });
+    let stderr = '';
+    transport.stderr?.on('data', chunk => { stderr += chunk; });
+    const client = new Client({ name: 'bridge-v5-redteam', version: '1.0.0' });
+
+    const textOf = res => (res.content || []).filter(p => p.type === 'text').map(p => p.text).join('\n');
+
+    try {
+        await client.connect(transport);
+        const send = client.callTool.bind(client);
+        client.callTool = ({ name, arguments: args }) => send({ name, arguments: { maid: 'tester', ...args } });
+
+        const listed = (await client.listTools()).tools.map(t => t.name);
+        for (const v5Tool of ['pf_mount_repo', 'pf_list_mounts', 'pf_remove_mount', 'pf_federated_impact']) {
+            assert(listed.includes(v5Tool), `expected ${v5Tool} in MCP tools/list`);
+        }
+
+        const createdRes = await client.callTool({ name: 'pf_create_project', arguments: { name: 'V5 MCP RedTeam', workspace: 'main' } });
+        assert.notEqual(createdRes.isError, true, textOf(createdRes));
+        const projectId = /projectId[：:]\s*`([^`]+)`/.exec(textOf(createdRes))?.[1];
+        assert(projectId, textOf(createdRes));
+
+        // Seed 2 JS modules with UTF-8 multi-byte symbols & Express route for contract + federated tests
+        const apiSrc = [
+            "function send(msg) {",
+            "  const tag = '琥珀⚡';",
+            "  return { tag, msg };",
+            "}",
+            "function mountRoutes(app) {",
+            "  app.post('/api/v5/sync', (req, res) => res.json(send(req.body)));",
+            "}",
+            "module.exports = { send, mountRoutes };",
+            "",
+        ].join('\n');
+        const callerSrc = [
+            "const { send } = require('./api');",
+            "function notifyUser(text) {",
+            "  return send(text);",
+            "}",
+            "module.exports = { notifyUser };",
+            "",
+        ].join('\n');
+        assert.notEqual((await client.callTool({ name: 'pf_create_file', arguments: { projectId, path: 'api.js', content: apiSrc, reason: 'seed api' } })).isError, true);
+        assert.notEqual((await client.callTool({ name: 'pf_create_file', arguments: { projectId, path: 'caller.js', content: callerSrc, reason: 'seed caller' } })).isError, true);
+
+        // 1. ReadCode contract projection + Query V5 q.unit / q.unitCallers + format='auto' + preview prepared capsuleId
+        const readCaller = await client.callTool({ name: 'pf_read_code', arguments: { projectId, path: 'caller.js' } });
+        assert.notEqual(readCaller.isError, true);
+        assert.match(textOf(readCaller), /关联契约（直接导入）[\s\S]*api\.js#send/);
+
+        const qPreview = await client.callTool({
+            name: 'pf_query',
+            arguments: {
+                projectId,
+                format: 'auto',
+                reason: '为 send 及其调用点补齐 priority 参数',
+                code: [
+                    "const u = await q.unit('api.js#send', { snippet: true });",
+                    "const r = await q.unitCallers('api.js#send', { snippet: 1 });",
+                    "const extCall = r.calls.find(c => c.path === 'caller.js');",
+                    "q.stageEdit(u.def, { appendParam: 'priority = 1' });",
+                    "q.stageEdit(extCall, { appendArg: '2' });",
+                    "return { callers: r.calls.length, staged: q.stagedEdits().count };",
+                ].join('\n'),
+            },
+        });
+        assert.notEqual(qPreview.isError, true, textOf(qPreview));
+        assert.deepEqual(qPreview.structuredContent.value, { callers: 2, staged: 2 });
+        const preparedCapId = qPreview.structuredContent?.capsule?.capsuleId;
+        assert.match(preparedCapId, /^cap_[a-f0-9]{12}$/);
+        assert.equal(qPreview.structuredContent.capsule.proposedReason, '为 send 及其调用点补齐 priority 参数');
+        assert.equal(await fs.readFile(path.join(mainRoot, 'api.js'), 'utf8'), apiSrc);
+
+        // 2. ReadCode(capsuleId) inspects prepared cap_* WITHOUT projectId; EditCode(capsuleId) commits WITHOUT projectId!
+        const inspectPrep = await client.callTool({ name: 'pf_read_code', arguments: { capsuleId: preparedCapId } });
+        assert.notEqual(inspectPrep.isError, true, textOf(inspectPrep));
+        assert.match(textOf(inspectPrep), /预检施工胶囊/);
+        assert.match(textOf(inspectPrep), /api\.js/);
+        assert.match(textOf(inspectPrep), /caller\.js/);
+
+        const commitPrep = await client.callTool({
+            name: 'pf_edit_code',
+            arguments: { capsuleId: preparedCapId, reason: '通过 MCP 免搬运提交预检胶囊' },
+        });
+        assert.notEqual(commitPrep.isError, true, textOf(commitPrep));
+        assert.match(await fs.readFile(path.join(mainRoot, 'api.js'), 'utf8'), /function send\(msg, priority = 1\)/);
+        assert.match(await fs.readFile(path.join(mainRoot, 'caller.js'), 'utf8'), /return send\(text, 2\);/);
+
+        // Consumed capsule replay without projectId reports exact capsule error (not missing projectId!)
+        const replayPrep = await client.callTool({
+            name: 'pf_edit_code',
+            arguments: { capsuleId: preparedCapId, reason: 'replay consumed capsule' },
+        });
+        assert.equal(replayPrep.isError, true);
+        assert.match(textOf(replayPrep), /不存在、已过期或已消费/);
+        assert.doesNotMatch(textOf(replayPrep), /尚未绑定任何工程/);
+
+        // 3. Query(commit=true) direct write success AND anchor-failure isError=true guard
+        const qCommitOk = await client.callTool({
+            name: 'pf_query',
+            arguments: {
+                projectId,
+                commit: true,
+                reason: 'Query 一步直写升级 priority 默认值',
+                code: "q.stageEdit('api.js', { target: 'priority = 1', replace: 'priority = 5' }); return q.stagedEdits();",
+            },
+        });
+        assert.notEqual(qCommitOk.isError, true, textOf(qCommitOk));
+        assert.equal(qCommitOk.structuredContent.committed, true);
+        assert.match(await fs.readFile(path.join(mainRoot, 'api.js'), 'utf8'), /priority = 5/);
+
+        const qCommitFail = await client.callTool({
+            name: 'pf_query',
+            arguments: {
+                projectId,
+                commit: true,
+                reason: '测试直写失败必须置 isError=true',
+                code: "q.stageEdit('api.js', { target: 'ANCHOR_NEVER_EXISTS_999', replace: 'x' }); return { attempted: true };",
+            },
+        });
+        assert.equal(qCommitFail.isError, true, 'failed Query(commit=true) must mark MCP isError=true');
+        assert(qCommitFail.structuredContent?.commitError);
+
+        // 4. Draft capsule rescue 1: CreateFile overwrite collision (>800 chars, verifying 16KiB unescaped error envelope!)
+        const bigBody = Array.from({ length: 28 }, (_, i) => `const line_${i} = '琥珀火精测试行_${i}_保持长正文零丢失';`).join('\n') + '\n';
+        const createCollide = await client.callTool({
+            name: 'pf_create_file',
+            arguments: { projectId, path: 'caller.js', content: bigBody, reason: '碰撞已有文件触发草稿救援' },
+        });
+        assert.equal(createCollide.isError, true);
+        const collideMsg = textOf(createCollide);
+        assert.doesNotMatch(collideMsg, /^\{"error":/);
+        assert.doesNotMatch(collideMsg, /Check VChat and history before retrying writes/);
+        const createDraftId = /`(cap_d_[a-f0-9]+)`/.exec(collideMsg)?.[1];
+        assert(createDraftId, `expected full untruncated cap_d_* in error: ${collideMsg}`);
+
+        // Retry CreateFile using ONLY capsuleId + overwrite=true + reason (zero body & zero projectId re-transmission!)
+        const createRescued = await client.callTool({
+            name: 'pf_create_file',
+            arguments: { capsuleId: createDraftId, overwrite: true, reason: '确认从草稿胶囊零搬运覆盖' },
+        });
+        assert.notEqual(createRescued.isError, true, textOf(createRescued));
+        assert.equal(await fs.readFile(path.join(mainRoot, 'caller.js'), 'utf8'), bigBody);
+
+        // Rollback caller.js overwrite so caller.js returns to valid module
+        assert.notEqual((await client.callTool({ name: 'pf_rollback', arguments: { projectId, batch: 'last', reason: '恢复 caller.js' } })).isError, true);
+
+        // 5. Draft capsule rescue 2: multi-step EditCode anchor mismatch -> MCP fixes=[{index, target}] guidance & calibration
+        const multiStepFail = await client.callTool({
+            name: 'pf_edit_code',
+            arguments: {
+                projectId,
+                path: 'api.js',
+                reason: '多步编辑第2步与第3步同时锚点失配验证一一对应映射',
+                edits: [
+                    { target: "const tag = '琥珀⚡';", replace: "const tag = '琥珀⚡V5';" },
+                    { target: 'NON_EXISTENT_STEP2_TARGET', replace: "// 第二步长代码载荷保留在内存草稿槽位中\n  const verified = true;\n  return { tag, msg, priority, verified };" },
+                    { target: 'NON_EXISTENT_STEP3_TARGET', replace: "module.exports = { send, mountRoutes, v5: true };" },
+                ],
+            },
+        });
+        assert.equal(multiStepFail.isError, true);
+        const multiFailText = textOf(multiStepFail);
+        const editDraftId = /`(cap_d_[a-f0-9]+)`/.exec(multiFailText)?.[1];
+        assert(editDraftId, multiFailText);
+        assert.match(multiFailText, /#1 步骤2 定位\/预检未通过/);
+        assert.match(multiFailText, /#2 步骤3 定位\/预检未通过/);
+        assert.match(multiFailText, /fixes=\[\{"index":1,"target":"正确的target"\},\{"index":2,"target":"正确的target"\}\]/, `expected 1-to-1 MCP fixes array hint, got:\n${multiFailText}`);
+
+        const readSlot2 = await client.callTool({ name: 'pf_read_code', arguments: { capsuleId: editDraftId, slot: 2 } });
+        assert.notEqual(readSlot2.isError, true, textOf(readSlot2));
+        assert.match(textOf(readSlot2), /const verified = true;/);
+
+        const fixedByArray = await client.callTool({
+            name: 'pf_edit_code',
+            arguments: {
+                capsuleId: editDraftId,
+                fixes: [
+                    { index: 1, target: 'return { tag, msg };' },
+                    { index: 2, target: 'module.exports = { send, mountRoutes };' },
+                ],
+                reason: '用结构化 fixes 数组一一对应修复第2步与第3步锚点并原子落盘',
+            },
+        });
+        assert.notEqual(fixedByArray.isError, true, textOf(fixedByArray));
+        const apiAfterFixes = await fs.readFile(path.join(mainRoot, 'api.js'), 'utf8');
+        assert.match(apiAfterFixes, /琥珀⚡V5/);
+        assert.match(apiAfterFixes, /const verified = true;/);
+        assert.match(apiAfterFixes, /v5: true/);
+
+        // 6. Draft capsule rescue 3: syntax error -> Source Map -> draftEdits local in-memory repair
+        const syntaxFail = await client.callTool({
+            name: 'pf_edit_code',
+            arguments: {
+                projectId,
+                path: 'caller.js',
+                reason: '故意引入语法错验证 Source Map + draftEdits',
+                target: 'return send(text, 2);',
+                replace: 'const broken = ;\n  const PaddingLine1 = 1;\n  const PaddingLine2 = 2;\n  return send(text, broken);',
+            },
+        });
+        assert.equal(syntaxFail.isError, true);
+        const syntaxDraftId = /`(cap_d_[a-f0-9]+)`/.exec(textOf(syntaxFail))?.[1];
+        assert(syntaxDraftId, textOf(syntaxFail));
+
+        const syntaxPatched = await client.callTool({
+            name: 'pf_edit_code',
+            arguments: {
+                capsuleId: syntaxDraftId,
+                draftRevision: 1,
+                draftEdits: [{ target: 'const broken = ;', replace: 'const broken = 7;' }],
+                reason: '通过 draftEdits 局部修补草稿语法错误',
+            },
+        });
+        assert.notEqual(syntaxPatched.isError, true, textOf(syntaxPatched));
+        assert.match(await fs.readFile(path.join(mainRoot, 'caller.js'), 'utf8'), /const broken = 7;/);
+
+        // 7. Federated multi-repo 4 tools + @alias/ read/outline + cross-repo write guard + static Trace
+        const mounted = await client.callTool({ name: 'pf_mount_repo', arguments: { projectId, alias: '@peer', workspace: 'peer' } });
+        assert.notEqual(mounted.isError, true, textOf(mounted));
+        assert.match(textOf(mounted), /@peer/);
+
+        const mountsList = await client.callTool({ name: 'pf_list_mounts', arguments: { projectId } });
+        assert.notEqual(mountsList.isError, true);
+        assert.match(textOf(mountsList), /@self/);
+        assert.match(textOf(mountsList), /@peer/);
+
+        const peerRead = await client.callTool({ name: 'pf_read_code', arguments: { projectId, path: '@peer/client.js' } });
+        assert.notEqual(peerRead.isError, true, textOf(peerRead));
+        assert.match(textOf(peerRead), /syncPeer/);
+
+        const peerOutline = await client.callTool({ name: 'pf_outline', arguments: { projectId, path: '@peer/client.js' } });
+        assert.notEqual(peerOutline.isError, true, textOf(peerOutline));
+        assert.match(textOf(peerOutline), /syncPeer/);
+
+        const fedImpact = await client.callTool({ name: 'pf_federated_impact', arguments: { projectId } });
+        assert.notEqual(fedImpact.isError, true, textOf(fedImpact));
+        assert.match(textOf(fedImpact), /http:\/api\/v5\/sync/);
+
+        // Cross-repo write guard must reject cleanly with workspace guidance & never create @peer dir in mainRoot
+        const crossWriteEdit = await client.callTool({
+            name: 'pf_edit_code',
+            arguments: { projectId, path: '@peer/client.js', target: 'syncPeer', replace: 'hacked', reason: 'test cross-repo guard' },
+        });
+        assert.equal(crossWriteEdit.isError, true);
+        assert.match(textOf(crossWriteEdit), /@peer（所属工作区 `peer`）[\s\S]*专司 ReadCode \/ Outline 跨仓只读瞭望/);
+
+        const crossWriteCreate = await client.callTool({
+            name: 'pf_create_file',
+            arguments: { projectId, path: '@peer/injected.js', content: 'bad', reason: 'test cross-repo create guard' },
+        });
+        assert.equal(crossWriteCreate.isError, true);
+        assert.match(textOf(crossWriteCreate), /专司 ReadCode \/ Outline 跨仓只读瞭望/);
+        assert.equal(await fs.stat(path.join(mainRoot, '@peer')).catch(() => null), null, 'must never create literal @peer folder in main repo');
+
+        const traced = await client.callTool({ name: 'pf_trace', arguments: { projectId, target: 'file:caller.js', traceMode: 'static' } });
+        assert.notEqual(traced.isError, true, textOf(traced));
+        assert.match(textOf(traced), /静态模式/);
+
+        const unmounted = await client.callTool({ name: 'pf_remove_mount', arguments: { projectId, alias: 'peer' } });
+        assert.notEqual(unmounted.isError, true, textOf(unmounted));
+        assert.match(textOf(unmounted), /已卸载联邦仓库 `@peer`/);
+    } catch (error) {
+        error.message += `\nServer stderr: ${stderr}`;
+        throw error;
+    } finally {
+        await client.close().catch(() => {});
+        host.close();
+        await service.cleanup();
+        await fs.rm(baseDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
 });

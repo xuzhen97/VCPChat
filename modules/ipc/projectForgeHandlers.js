@@ -14,11 +14,16 @@ const PLUGIN_DIR = path.join(__dirname, '..', '..', 'VCPDistributedServer', 'Plu
 const CHANNELS = [
     'project-forge:list-projects',
     'project-forge:get-project',
+    'project-forge:get-home',
+    'project-forge:update-home',
     'project-forge:get-timeline',
     'project-forge:export-report',
     'project-forge:search-history',
     'project-forge:get-batch',
+    'project-forge:get-batch-bulk',
     'project-forge:get-node',
+    'project-forge:get-node-diff-symbols',
+    'project-forge:scan-write-impact',
     'project-forge:revert-file',
     'project-forge:delete-project',
     'project-forge:accept-project',
@@ -46,9 +51,12 @@ function setupEventListener() {
 
 function readPluginConfig() {
     try {
-        const envPath = path.join(PLUGIN_DIR, 'config.env');
-        if (!fs.existsSync(envPath)) return {};
-        return require('dotenv').parse(fs.readFileSync(envPath));
+        const { ensureEnvFileSync } = require('../../VCPDistributedServer/shared/envBootstrap.js');
+        const { activePath } = ensureEnvFileSync(PLUGIN_DIR, {
+            pairs: [['config.env', 'config.env.example']],
+        });
+        if (!activePath || !fs.existsSync(activePath)) return {};
+        return require('dotenv').parse(fs.readFileSync(activePath));
     } catch (error) {
         console.warn('[ProjectForgeGUI] Failed to read plugin config.env:', error.message);
         return {};
@@ -92,6 +100,10 @@ function initialize({ workspaceService = null, subscriptions = null, ipcMain: in
 
     ipcMain.handle('project-forge:list-projects', wrap((options = {}) => forge().listProjects(options)));
     ipcMain.handle('project-forge:get-project', wrap(projectId => forge().getProject(String(projectId || ''))));
+    // 工作计划：只转交工程编号、分节和正文。
+    ipcMain.handle('project-forge:get-home', wrap(projectId => forge().getHome(projectId)));
+    ipcMain.handle('project-forge:update-home', wrap((projectId, section, content) =>
+        forge().updateHome(projectId, section, content)));
     ipcMain.handle('project-forge:get-timeline', wrap((projectId, options = {}) => forge().getTimeline(projectId, options || {})));
     ipcMain.handle('project-forge:export-report', async (event, projectId) => {
         try {
@@ -114,7 +126,10 @@ function initialize({ workspaceService = null, subscriptions = null, ipcMain: in
     });
     ipcMain.handle('project-forge:search-history', wrap((filters = {}) => forge().searchHistory(filters || {})));
     ipcMain.handle('project-forge:get-batch', wrap((projectId, batchId) => forge().getBatchNodes(String(projectId || ''), batchId)));
+    ipcMain.handle('project-forge:get-batch-bulk', wrap((projectId, batchIds = []) => forge().getBatchNodesBulk(String(projectId || ''), Array.isArray(batchIds) ? batchIds : [])));
     ipcMain.handle('project-forge:get-node', wrap((projectId, nodeId) => forge().getNodeDetail(String(projectId || ''), nodeId)));
+    ipcMain.handle('project-forge:get-node-diff-symbols', wrap((items = []) => forge().getNodeDiffSymbols(Array.isArray(items) ? items : [])));
+    ipcMain.handle('project-forge:scan-write-impact', wrap(projectId => forge().scanWriteImpact(String(projectId || ''))));
     ipcMain.handle('project-forge:revert-file', wrap((payload = {}) => {
         const p = payload && typeof payload === 'object' ? payload : {};
         return forge().revertFileChange({

@@ -266,6 +266,28 @@ function showContextMenu(event, messageItem, message) {
                 closeContextMenu();
             };
             menu.appendChild(editOption);
+
+            const liveMessage = (message.id && Array.isArray(currentChatHistoryArray)
+                ? currentChatHistoryArray.find(entry => entry?.id === message.id)
+                : null) || messageItem._vcpMessageModel || message;
+            const isMutatingLocked = messageItem.dataset?.vcpAttachmentSorting === 'true'
+                || Boolean(contextMenuDependencies.isMessageActive?.(message.id));
+            const visibilityInspection = (!isMutatingLocked && message.id && typeof contextMenuDependencies.inspectMessageContextVisibility === 'function')
+                ? contextMenuDependencies.inspectMessageContextVisibility(liveMessage)
+                : null;
+            if (visibilityInspection?.action && typeof contextMenuDependencies.setMessageContextItemsVisibility === 'function') {
+                const { targetHidden, label, icon, title } = visibilityInspection.action;
+                const batchVisibilityOption = ownerDocument.createElement('div');
+                batchVisibilityOption.classList.add('context-menu-item');
+                batchVisibilityOption.dataset.contextAction = targetHidden ? 'batch-hide-context-items' : 'batch-show-context-items';
+                batchVisibilityOption.title = title;
+                batchVisibilityOption.innerHTML = `<i class="fas ${icon}" aria-hidden="true"></i> ${label}`;
+                batchVisibilityOption.onclick = async () => {
+                    closeContextMenu();
+                    await contextMenuDependencies.setMessageContextItemsVisibility(messageItem, targetHidden);
+                };
+                menu.appendChild(batchVisibilityOption);
+            }
         }
 
         if (currentSelectedItemVal.type === 'agent' && contextMenuDependencies.compactContext) {
@@ -312,7 +334,7 @@ function showContextMenu(event, messageItem, message) {
                 const contentClone = contentDiv.cloneNode(true);
                 // 移除不应参与复制的渲染辅助节点，避免把附件删除按钮的 × 一起复制进去
                 contentClone.querySelectorAll(
-                    '.vcp-tool-use-bubble, .vcp-tool-result-bubble, .vcp-tool-call-summary-bubble, .vcp-flowlock-bubble, .vcp-role-divider, .vcp-thought-chain-bubble, .message-attachments, .message-attachment-remove-btn, .message-attachment-eye-btn, .message-attachment-hidden-badge, style, script'
+                    '.vcp-tool-use-bubble, .vcp-tool-result-bubble, .vcp-tool-call-summary-bubble, .vcp-flowlock-bubble, .vcp-role-divider, .vcp-thought-chain-bubble, .message-attachments, .message-attachment-remove-btn, .message-attachment-eye-btn, .message-attachment-drag-handle, .message-attachment-hidden-badge, style, script'
                 ).forEach(el => el.remove());
                 // 修复：清理多余的空行，确保最多只有一个空行
                 textToCopy = contentClone.innerText.replace(/\n{3,}/g, '\n\n').trim();

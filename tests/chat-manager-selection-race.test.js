@@ -10,6 +10,7 @@ test.before(async () => {
         ...await import('../modules/chat/contextCompactionState.js'),
         ...await import('../modules/chat/chatHistoryMutationAuthority.js'),
         ...await import('../modules/chat/historyJsonEquality.js'),
+        ...await import('../modules/renderer/attachmentSortable.js'),
     };
 });
 
@@ -49,6 +50,7 @@ function createFixture(options = {}) {
         .replace(/import\s*\{\s*equalHistoryJson\s*\}\s*from\s*['"][^'"]+['"];\s*/, '')
         .replace(/import\s*\{[^}]*\}\s*from\s*['"]\.\/chat\/contextCompaction(?:Service|State)\.js['"];\s*/g, '')
         .replace(/import\s*\{[\s\S]*?\}\s*from\s*['"]\.\/chat\/singleChatRequestOrchestrator\.js['"];\s*/, '')
+        .replace(/import\s*\{[\s\S]*?\}\s*from\s*['"]\.\/renderer\/attachmentSortable\.js['"];\s*/, '')
         .replace(/import\s*\{\s*publishConversationSelection\s*\}\s*from\s*['"][^'"]+['"];\s*/, '')
         .replace(/\bexport\s+(?=const\s+chatManager\b)/, '');
     // 切换完成时发出去的会话，记下来给断言用
@@ -843,6 +845,81 @@ test('ChatManager dispose retracts Canvas subscriptions and ignores late Canvas 
     assert.equal(input.value, 'stable');
     assert.equal(fixture.chatManager.isReady(), false);
     fixture.dom.window.close();
+});
+
+async function selectAgentB(fixture) {
+    const selected = fixture.chatManager.selectItem('agent-b', 'agent', 'Agent B', null, fixture.configs['agent-b']);
+    await new Promise(resolve => setImmediate(resolve));
+    fixture.topicRequests.get('agent-b').resolve(fixture.configs['agent-b'].topics);
+    await selected;
+}
+
+test('history sync looks up mounted bubbles once instead of once per history entry', async t => {
+    const fixture = createFixture();
+    t.after(() => fixture.dom.window.close());
+    await selectAgentB(fixture);
+
+    const rows = Array.from({ length: 200 }, (_, index) => ({
+        id: 'row-' + index, role: 'user', content: 'text', timestamp: index + 1,
+        attachments: [{ name: 'a.txt' }, { name: 'b.txt' }],
+    }));
+    fixture.setPersistedHistory('agent-b', 'topic-b', rows);
+    fixture.setCurrentHistory(rows);
+    fixture.messageRenderer.clearChat();
+    await fixture.messageRenderer.renderHistory(rows.slice(-4));
+    const root = fixture.window.document.getElementById('chatMessages');
+    root.querySelector('[data-message-id="row-199"]').dataset.vcpAttachmentSorting = 'true';
+    let lookups = 0;
+    for (const key of ['querySelector', 'querySelectorAll']) {
+        const query = root[key];
+        root[key] = function (selector, ...args) {
+            if (selector.includes('data-message-id')) lookups++;
+            return query.call(this, selector, ...args);
+        };
+    }
+    await fixture.chatManager.syncHistoryFromFile('agent-b', 'agent', 'topic-b');
+    assert.ok(lookups <= 2, 'attachment-sorting check and final ordering used ' + lookups + ' queries');
+    const state = fixture.state();
+    assert.equal(state.history.length, 200);
+    assert.equal(state.history.at(-1).attachments, rows.at(-1).attachments);
+    assert.deepEqual(state.visibleMessageIds, rows.slice(-4).map(row => row.id));
+});
+
+test('history sync rechecks attachment drags after an awaited bubble update', async t => {
+    const fixture = createFixture();
+    t.after(() => fixture.dom.window.close());
+    await selectAgentB(fixture);
+
+    const rows = ['active', 'replace', 'started', 'ended'].map((id, index) => ({
+        id, role: 'user', content: 'text', timestamp: index + 1,
+        attachments: [{ name: 'a.txt' }, { name: 'b.txt' }],
+    }));
+    fixture.setCurrentHistory(rows);
+    fixture.setPersistedHistory('agent-b', 'topic-b', rows.map(row => ({
+        ...row, attachments: [...row.attachments].reverse(), revision: 2,
+    })));
+    fixture.messageRenderer.clearChat();
+    await fixture.messageRenderer.renderHistory(rows);
+    const root = fixture.window.document.getElementById('chatMessages');
+    const [active, , started, ended] = root.querySelectorAll('.message-item[data-message-id]');
+    active.dataset.vcpAttachmentSorting = 'true';
+    ended.dataset.vcpAttachmentSorting = 'true';
+    const updated = [];
+    fixture.messageRenderer.updateMessageUI = async id => {
+        updated.push(id);
+        if (id !== 'replace') return;
+        await new Promise(resolve => setImmediate(resolve));
+        const replacement = started.cloneNode(true);
+        replacement.dataset.vcpAttachmentSorting = 'true';
+        started.replaceWith(replacement);
+        delete ended.dataset.vcpAttachmentSorting;
+    };
+
+    await fixture.chatManager.syncHistoryFromFile('agent-b', 'agent', 'topic-b');
+    assert.deepEqual(updated, ['replace', 'ended']);
+    const { history } = fixture.state();
+    assert.deepEqual(history.map(row => row.attachments[0].name), ['a.txt', 'b.txt', 'a.txt', 'b.txt']);
+    assert.ok(history.every(row => row.revision === 2));
 });
 
 test('a history-file sync resolving after selection changes cannot mutate the new conversation', async () => {
@@ -1726,7 +1803,6 @@ test('ordinary send preflight counts expanded text before compaction or admissio
     }
 });
 
-
 test('blueprint embed view does not overwrite the shared lastOpen session state', async () => {
     const fixture = createFixture({ url: 'https://vcpchat.local/?embed=blueprint' });
     try {
@@ -1736,6 +1812,108 @@ test('blueprint embed view does not overwrite the shared lastOpen session state'
         await selected;
         assert.equal(fixture.state().topicId, 'topic-a');
         assert.equal(fixture.savedSettings.length, 0, 'blueprint embed view must not write shared session.json');
+    } finally {
+        fixture.dom.window.close();
+    }
+});
+
+test('admission send re-populates {{VCPChatCanvas}} placeholder, dispatches input event, and deduplicates stop-retract drafts while Canvas is open', async () => {
+    const requests = [];
+    const fixture = createFixture({
+        topicAdmissionSubmit: async request => {
+            requests.push(structuredClone(request));
+            return { success: true, queued: true, entryId: `entry-${requests.length}` };
+        },
+    });
+    try {
+        await selectAdmissionFixture(fixture);
+        const input = fixture.window.document.getElementById('messageInput');
+        let inputEvents = 0;
+        input.addEventListener('input', () => { inputEvents += 1; });
+
+        // 1) Canvas 独立视窗存在且开启自动填入：带占位符发送后自动补位并触发 input 事件
+        fixture.canvas.emitContent({ path: 'canvas.md', autoFillPlaceholder: true });
+        assert.equal(fixture.chatManager.isCanvasAutoFillActive(), true);
+        assert.equal(input.value, '{{VCPChatCanvas}}');
+        inputEvents = 0;
+
+        input.value = '帮我重构这个函数 {{VCPChatCanvas}}';
+        await fixture.chatManager.handleSendMessage();
+        assert.equal(requests.length, 1);
+        assert.equal(requests[0].message.content, '帮我重构这个函数 {{VCPChatCanvas}}');
+        assert.equal(input.value, '{{VCPChatCanvas}}');
+        assert.equal(inputEvents, 1);
+
+        // 2) 发出后 3 秒内按停止撤回：若当前框内仅是自动补位的 {{VCPChatCanvas}} 且原稿已含占位符，不重复叠出两份占位符
+        fixture.chatManager.restoreSentDrafts([requests[0].message]);
+        assert.equal(input.value, '帮我重构这个函数 {{VCPChatCanvas}}');
+
+        // 3) 用户手动删掉占位符只发纯文本：发送后依然在新一轮空对话框自动补位 {{VCPChatCanvas}}
+        input.value = '这轮不带画布正文';
+        inputEvents = 0;
+        await fixture.chatManager.handleSendMessage();
+        assert.equal(requests.length, 2);
+        assert.equal(requests[1].message.content, '这轮不带画布正文');
+        assert.equal(input.value, '{{VCPChatCanvas}}');
+        assert.equal(inputEvents, 1);
+
+        // 4) Canvas 关闭自动填入或关闭窗口后，发送不再补位
+        fixture.canvas.emitContent({ path: 'canvas.md', autoFillPlaceholder: false });
+        assert.equal(fixture.chatManager.isCanvasAutoFillActive(), false);
+        assert.equal(input.value, '');
+        input.value = '关闭自动填入后的消息';
+        await fixture.chatManager.handleSendMessage();
+        assert.equal(input.value, '');
+
+        fixture.canvas.emitContent({ path: 'canvas.md', autoFillPlaceholder: true });
+        fixture.canvas.emitClosed();
+        assert.equal(fixture.chatManager.isCanvasAutoFillActive(), false);
+        input.value = '关窗后的消息';
+        await fixture.chatManager.handleSendMessage();
+        assert.equal(input.value, '');
+    } finally {
+        fixture.dom.window.close();
+    }
+});
+
+test('group send awaits groupRenderer admission outcome before re-populating {{VCPChatCanvas}} and preserves draft on failure', async () => {
+    let shouldSucceed = false;
+    let fixture;
+    fixture = createFixture({
+        groupRenderer: {
+            isPendingUserMessage: () => false,
+            acknowledgePendingUserMessage: () => {},
+            loadGroupChatHistory: async () => {},
+            handleSendGroupMessage: async () => {
+                if (!shouldSucceed) return { success: false, error: 'queue rejected' };
+                const input = fixture.window.document.getElementById('messageInput');
+                input.value = '';
+                fixture.attachmentRef.set([]);
+                return { success: true, queued: true };
+            },
+        },
+    });
+    try {
+        const selecting = fixture.chatManager.selectItem('group-jev', 'group', 'JEV Group', null, fixture.configs['group-jev']);
+        await new Promise(resolve => setImmediate(resolve));
+        fixture.topicRequests.get('group-jev').resolve(fixture.configs['group-jev'].topics);
+        await selecting;
+
+        const input = fixture.window.document.getElementById('messageInput');
+        fixture.canvas.emitContent({ path: 'group-canvas.md', autoFillPlaceholder: true });
+
+        // 群聊入队失败：保留原草稿，不被提前清空或覆盖为裸占位符
+        input.value = '群聊失败保留草稿 {{VCPChatCanvas}}';
+        await fixture.chatManager.handleSendMessage();
+        assert.equal(input.value, '群聊失败保留草稿 {{VCPChatCanvas}}');
+
+        // 群聊入队成功：清空后自动补位 {{VCPChatCanvas}} 并触发冒泡 input 事件
+        shouldSucceed = true;
+        let inputEvents = 0;
+        input.addEventListener('input', () => { inputEvents += 1; });
+        await fixture.chatManager.handleSendMessage();
+        assert.equal(input.value, '{{VCPChatCanvas}}');
+        assert.equal(inputEvents, 1);
     } finally {
         fixture.dom.window.close();
     }
