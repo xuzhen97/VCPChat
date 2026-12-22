@@ -2,11 +2,14 @@
 // 通过 window.nextUiApps 登记到 VCPContributions.apps，供右栏“应用”显示。
 // 点开时只打开蓝图工作台的独立窗口，不在主窗口内挂载界面。
 
+import { installBlueprintTagRenderer } from './blueprintTagRenderer.js';
+
 const ICON = '<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square">'
     + '<rect x="3" y="4" width="6" height="6"/><rect x="15" y="4" width="6" height="6"/><rect x="9" y="14" width="6" height="6"/>'
     + '<path d="M9 7h6M6 10v7h3M18 10v7h-3"/></svg>';
 
 export function install(context = {}) {
+    installBlueprintTagRenderer();
     const chatAPI = context.chatAPI || window.chatAPI || null;
     const { refs, itemListManager, chatManager, messageRenderer } = context;
     const isEmbed = typeof window !== 'undefined'
