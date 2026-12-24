@@ -58,7 +58,6 @@ async function createTopicMessageAdmissionHost({
                 return history;
             }, { requireExisting: true });
             try {
-            try {
                 if (!sender()) throw new Error('主聊天窗口不可用');
                 broadcast('topic-admission:committed', {
                     scope, messageId: message.id, ...(stored ? { message: stored } : {}),
