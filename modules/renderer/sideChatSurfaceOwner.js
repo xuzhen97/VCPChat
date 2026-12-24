@@ -4,6 +4,7 @@
  */
 'use strict';
 
+import { isContextCheckpoint } from '../chat/contextCompactionState.js';
 import { escapeHtmlValue as escapeHtml } from '../ui-system/text-escape.js';
 import { createSideChatShell } from './side-chat/shell.js';
 import { createSideChatComposerState } from './side-chat/composer-state.js';
@@ -131,7 +132,7 @@ export async function mountSideChatSurface(container, {
         pending.then(() => pendingHistoryWrites.delete(pending), () => pendingHistoryWrites.delete(pending));
         return pending;
     }
-    // 重新回复先存截短的历史再发送：这段 await 期间还没有 activeSendController，另起的发送会和它撞车
+    // 重新回复收尾时可能要把旧问答放回画面，这段时间不能另起一次发送
     let isRegenerating = false;
     let isComposing = false;
     let activeOperation = null;
@@ -701,7 +702,7 @@ export async function mountSideChatSurface(container, {
         });
     };
 
-    async function runSend(payload, submittedAttachments, restoreDraft) {
+    async function runSend(payload, submittedAttachments, restoreDraft, replacedMessageIds = []) {
         // 停止按钮从准备阶段就可用：父快照、落盘和请求组装也属于这一轮。
         const sendController = new (doc.defaultView?.AbortController || AbortController)();
         activeSendController = sendController;
@@ -722,7 +723,7 @@ export async function mountSideChatSurface(container, {
             .filter(msg => msg?.role === 'user').map(msg => msg.id ?? msg));
         const restoreDraftIfRetracted = () => {
             const history = enhancedConversation?.historyRef?.get?.() || [];
-            if (history.some(msg => msg?.role === 'user' && !userMessagesBefore.has(msg.id ?? msg))) return;
+            if (history.some(msg => msg?.role === 'user' && !isContextCheckpoint(msg) && !userMessagesBefore.has(msg.id ?? msg))) return;
             restoreDraft();
         };
 
@@ -739,6 +740,7 @@ export async function mountSideChatSurface(container, {
                 input: textarea,
                 domRenderer: surface.renderer,
                 signal: sendController.signal,
+                replacedMessageIds,
                 propagateError: true
             });
 
@@ -823,35 +825,21 @@ export async function mountSideChatSurface(container, {
                 ...(att._clientEditUid ? { _clientEditUid: att._clientEditUid } : {}),
                 _fileManagerData: att._fileManagerData || {}
             }));
-        const kept = history.slice(0, questionIndex);
-        // 截断落盘期间就算这一轮在忙：否则这时按回车会另起一轮，两轮抢同一个停止按钮和内存里的历史
-        form.setAttribute('aria-busy', 'true');
-        const releaseBusy = () => {
-            if (isDisposed) return;
-            form.removeAttribute('aria-busy');
-            updateComposerState();
-        };
-        let saved;
-        try {
-            saved = await saveOwnedHistory(kept);
-        } catch (error) {
-            saved = { error: error?.message || String(error) };
-        }
-        if (saved && (saved.success === false || saved.error)) {
-            releaseBusy();
-            updateStatus(`重新回复失败：${saved.error || '保存历史出错'}`, 'error');
-            return;
-        }
-        if (isDisposed) return;
-        for (const msg of history.slice(questionIndex)) renderer.removeMessageById(msg.id, false);
-        enhancedConversation.historyRef.set(kept);
+        const removed = history.slice(questionIndex);
+        for (const msg of removed) renderer.removeMessageById(msg.id, false);
+        enhancedConversation.historyRef.set(history.slice(0, questionIndex));
         updateEmptyState();
-        await runSend(text, attachments, () => {
-            if (!textarea.value) textarea.value = text;
-            attachmentsOwner.restore(attachments);
-            updateComposerState();
-            scheduleInputSave();
-        });
+        // 这里不先保存截短的历史：旧问答由新提问落盘时一并换掉，在那之前失败或停止，磁盘保持原样。
+        // 不能先删再写回，数据服务会把刚消失的消息 ID 记为已删除，写回后仍会被清掉。
+        await runSend(text, attachments, () => {}, removed.map(msg => msg.id));
+        if (isDisposed) return;
+        const current = enhancedConversation.historyRef.get() || [];
+        const keptIds = new Set(history.slice(0, questionIndex).map(msg => msg.id));
+        if (current.some(msg => msg?.role === 'user' && !keptIds.has(msg.id) && !isContextCheckpoint(msg))) return;
+        // 新提问没有存下来，把原来的问答放回画面
+        enhancedConversation.historyRef.set([...current, ...removed]);
+        for (const msg of removed) await renderer.renderMessage(msg, true);
+        updateEmptyState();
     }
 
     // 消息里的交互按钮：和主聊一样只发这段文本，不覆盖、也不带上输入框里还没发出去的草稿、引用和附件
@@ -963,26 +951,8 @@ export async function mountSideChatSurface(container, {
                 // 上下文与 descriptor 必须同源（P1#1）：从非当前节点分叉时，按目标分支身份收集
                 // 它的祖先快照与本支历史，而不是拿当前视图的上下文张冠李戴。
                 // 目标分支在其他标签里生成时同样拦截——busy 检查覆盖所有挂载实例，不只当前视图。
+                // 点下直接按时间命名并创建，名称之后在分支行上修改
                 let ctx;
-                if (isCurrentBranch) {
-                    ctx = collectAncestorContext();
-                } else {
-                    const collected = await branchApi.collectBranchContext({ childTopicId: targetBranchId, currentDescriptor });
-                    if (!collected) {
-                        chatCapabilities?.uiHelper?.showToastNotification?.('无法读取目标分支的上下文，请稍后再试', 'error');
-                        return;
-                    }
-                    if (collected.busy) {
-                        chatCapabilities?.uiHelper?.showToastNotification?.('目标分支正在生成回复，请等它完成后再开分支', 'warning');
-                        return;
-                    }
-                    ctx = collected.messages;
-                }
-
-                const hint = targetNode ? `（从「${targetNode.forkLabel || targetNode.branchTitle || targetNode.title}」派生）` : '';
-                const defaultLabel = await branchApi.promptTitle('', hint);
-                if (defaultLabel === null || isDisposed) return;
-                // 命名期间会话可能发生变化，分叉前重新核验并取最新稳定上下文。
                 let finalDescriptor = sourceDescriptor;
                 if (isCurrentBranch) {
                     if (handle.isBusy()) {
@@ -995,7 +965,7 @@ export async function mountSideChatSurface(container, {
                     const latest = await branchApi.collectBranchContext({ childTopicId: targetBranchId, currentDescriptor });
                     if (isDisposed) return;
                     if (!latest || latest.busy) {
-                        chatCapabilities?.uiHelper?.showToastNotification?.('目标分支状态已变化或无法读取，请稍后再开分支', 'warning');
+                        chatCapabilities?.uiHelper?.showToastNotification?.(latest ? '目标分支正在处理消息，请稍后再开分支' : '无法读取目标分支的上下文，请稍后再试', 'warning');
                         return;
                     }
                     ctx = latest.messages;
@@ -1005,8 +975,8 @@ export async function mountSideChatSurface(container, {
                     descriptor: finalDescriptor,
                     ancestorMessages: ctx,
                     forkMessageId: null,
-                    forkLabel: defaultLabel,
-                    branchTitle: defaultLabel
+                    forkLabel: '',
+                    branchTitle: ''
                 });
             },
             onExportNote: async () => {

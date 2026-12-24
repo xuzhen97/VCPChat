@@ -102,13 +102,55 @@ export const chatManager = (() => {
     function getSentDraft(messageId) {
         return sentDrafts.get(messageId) || null;
     }
+    // 按下发送先放出用户气泡，检查和存盘在后面做。存盘确认或撤回之前，这里记着它属于哪个话题。
+    const optimisticSends = new Map(); // messageId -> { itemId, itemType, topicId }
+    function isScopeVisible(scope) {
+        const item = currentSelectedItemRef.get();
+        return item?.id === scope?.itemId && item?.type === scope?.itemType && currentTopicIdRef.get() === scope?.topicId;
+    }
+    function retractOptimisticSend(messageId) {
+        const scope = optimisticSends.get(messageId);
+        if (!scope) return false;
+        optimisticSends.delete(messageId);
+        if (isScopeVisible(scope)) {
+            messageRenderer?.removeMessageById?.(messageId, false);
+            currentChatHistoryRef.set(currentChatHistoryRef.get().filter(message => message.id !== messageId));
+        }
+        return true;
+    }
+    // 主进程带回已存盘的那一条：同一个气泡直接转正，不必为它重读整份历史。返回 false 时由调用方照常同步。
+    function confirmOptimisticSend(scope, message) {
+        if (!message?.id || !optimisticSends.delete(message.id) || !isScopeVisible(scope)) return false;
+        const history = currentChatHistoryRef.get();
+        if (!history.some(entry => entry.id === message.id)) return false;
+        currentChatHistoryRef.set(history.map(entry => (entry.id === message.id ? message : entry)));
+        return true;
+    }
+    // 没能马上入场的消息（话题正忙、已暂停）由暂挂队列显示，撤掉气泡，避免同一条出现两次。
+    function reconcileOptimisticSends(entries) {
+        for (const entry of entries || []) {
+            if (!entry?.committed && optimisticSends.has(entry?.message?.id)
+                && (['recovered', 'failed', 'uncertain'].includes(entry.state)
+                    || (entry.state === 'queued' && entry.deferred !== false))) retractOptimisticSend(entry.message.id);
+        }
+    }
+    // 等气泡画出来再做后面的检查；窗口在后台时没有帧，由定时器放行。
+    function waitForNextPaint() {
+        return new Promise(resolve => {
+            const timer = setTimeout(resolve, 60);
+            globalThis.requestAnimationFrame?.(() => setTimeout(() => { clearTimeout(timer); resolve(); }, 0));
+        });
+    }
+
     // 把撤回的消息放回输入框：没有草稿留底的，用消息里的文字。输入框里已经写了新的，放回的接在前面，两段都不丢。
-    function restoreSentDrafts(messages) {
+    // 给出 scope 且该话题已不在前台时，放回它自己的草稿，不动当前输入框。
+    function restoreSentDrafts(messages, scope = null) {
         const { messageInput } = elements;
         if (!messageInput || !Array.isArray(messages) || messages.length === 0) return false;
         const texts = [];
         const files = [];
         for (const message of messages) {
+            retractOptimisticSend(message?.id);
             const draft = sentDrafts.get(message?.id);
             sentDrafts.delete(message?.id);
             const text = draft ? draft.content : (typeof message?.content === 'string' ? message.content : '');
@@ -116,12 +158,18 @@ export const chatManager = (() => {
             if (draft?.attachedFiles?.length) files.push(...draft.attachedFiles);
         }
         if (!texts.length && !files.length) return false;
-        const current = messageInput.value;
-        const keepTrailingCurrent = Boolean(
-            current
-            && !(current.trim() === CANVAS_PLACEHOLDER && texts.some(text => text.includes(CANVAS_PLACEHOLDER)))
-        );
-        messageInput.value = [...texts, ...(keepTrailingCurrent ? [current] : [])].join('\n\n');
+        const mergeText = current => {
+            const keepTrailingCurrent = Boolean(
+                current
+                && !(current.trim() === CANVAS_PLACEHOLDER && texts.some(text => text.includes(CANVAS_PLACEHOLDER)))
+            );
+            return [...texts, ...(keepTrailingCurrent ? [current] : [])].join('\n\n');
+        };
+        if (scope && mainRendererFunctions.updateInactiveDraft?.(scope, draft => ({
+            text: mergeText(draft.text),
+            attachments: [...files, ...draft.attachments],
+        }))) return true;
+        messageInput.value = mergeText(messageInput.value);
         if (files.length) attachedFilesRef.set([...files, ...(attachedFilesRef.get() || [])]);
         mainRendererFunctions.updateAttachmentPreview?.();
         notifyMessageInputChanged(messageInput);
@@ -167,7 +215,7 @@ export const chatManager = (() => {
         }
     }
 
-    async function checkStreamContextBudget({ messageId, context, text, tool_calls, cancelStream, isActive = () => true }) {
+    async function checkStreamContextBudget({ messageId, context, text, tool_calls, decision, cancelStream, isActive = () => true, hasNewText = () => false }) {
         const isStreamActive = () => !disposed && isActive()
             && streamProjection?.isMessageActive?.(messageId) !== false;
         if (!isStreamActive() || context?.isGroupMessage || context?.groupId
@@ -177,14 +225,15 @@ export const chatManager = (() => {
         const canRelay = Boolean(context.admissionToken
             && typeof electronAPI.topicAdmissionRelay === 'function'
             && typeof electronAPI.topicAdmissionList === 'function');
-        const compressionEnabled = globalSettingsRef.get().enableContextCompaction === true;
+        const compressionEnabled = decision ? decision.needsCompression === true
+            : globalSettingsRef.get().enableContextCompaction === true;
         if (!canRelay && !compressionEnabled) return;
         const boundaryCheck = { cancelled: false };
         streamBoundaryChecks.set(messageId, boundaryCheck);
         try {
             const scope = { itemId: context.agentId, itemType: 'agent', topicId: context.topicId };
-            let hasPending = false;
-            if (canRelay) {
+            let hasPending = canRelay && decision?.hasPending === true;
+            if (canRelay && !decision) {
                 const receipt = await electronAPI.topicAdmissionList(scope);
                 if (boundaryCheck.cancelled || !isStreamActive()) return;
                 if (!receipt?.success || !Array.isArray(receipt.entries)) {
@@ -195,8 +244,8 @@ export const chatManager = (() => {
                 hasPending = !entries.some(entry => ['recovered', 'failed', 'uncertain'].includes(entry.state))
                     && entries.some(entry => entry.state === 'queued' && !entry.kind && !entry.committed);
             }
-            let needsCompression = false;
-            if (compressionEnabled) {
+            let needsCompression = compressionEnabled && decision?.needsCompression === true;
+            if (compressionEnabled && !decision) {
                 const selected = currentSelectedItemRef.get();
                 const visible = selected?.id === scope.itemId && selected.type === 'agent'
                     && currentTopicIdRef.get() === scope.topicId;
@@ -213,6 +262,8 @@ export const chatManager = (() => {
             }
             if (!isStreamActive() || boundaryCheck.cancelled || streamCompactionRequests.has(messageId)
                 || (!hasPending && !needsCompression)) return;
+            // 核对期间模型已经接着写了，插话就留在队列里，等下一次工具返回或回复结束，不在正文中间打断。
+            if (!decision && !needsCompression && hasNewText()) return;
             // The adapter installs the durable handover before exposing this capability.
             const relay = canRelay && typeof finishStreamAdmissionRelay === 'function';
             streamCompactionRequests.set(messageId, {
@@ -225,6 +276,9 @@ export const chatManager = (() => {
                 compactionFlowlock?.markRelaySuspension?.(flowlockLease, context.admissionToken);
             }
             notifySendStateChanged();
+            // Main already owns the interrupt, deadline and reader. Keep only the
+            // local Flowlock/commit continuation until the durable writer moves.
+            if (decision) return;
             let stopTimer;
             const intent = streamCompactionRequests.get(messageId);
             const settled = new Promise(resolve => {
@@ -479,7 +533,7 @@ export const chatManager = (() => {
                 historyRef.set([...history]);
                 const node = await target?.renderMessage?.(message, options.throughMessageId != null);
                 if (isCurrent()) {
-                    orderRenderedHistory(node?.parentNode || elements.chatMessagesDiv, history);
+                    orderRenderedHistory(node?.parentNode || elements.chatMessagesDiv, options.renderedHistoryRef?.get() || history);
                     const fidelity = message?.contextCompaction?.fidelity;
                     const continuity = message?.contextCompaction?.continuity;
                     const missing = Number.isFinite(fidelity?.total) ? fidelity.total - fidelity.preserved : 0;
@@ -546,6 +600,7 @@ export const chatManager = (() => {
     let itemSelectionGeneration = 0;
     let topicSelectionGeneration = 0;
     let topicCreationGeneration = 0;
+    let pendingTopicCreation = null; // 已清成空白页、新话题还没建好
     let pendingItemSelectionToken = null;
     let emptyStateObserver = null;
     let canvasContentDisposer = null;
@@ -617,7 +672,8 @@ export const chatManager = (() => {
         return next;
     }
 
-    function persistOutgoingUserMessage(sendContext, userMessage) {
+    // replacedIds：重新回复要换掉的旧问答，与新提问在同一次保存里替换
+    function persistOutgoingUserMessage(sendContext, userMessage, replacedIds = []) {
         const signature = `${sendContext.agentId}:${sendContext.topicId}`;
         const previous = outgoingPersistenceQueues.get(signature) || Promise.resolve();
         const operation = previous.catch(() => {}).then(async () => {
@@ -625,9 +681,10 @@ export const chatManager = (() => {
             if (!Array.isArray(persisted)) {
                 throw new Error(persisted?.error || '读取聊天记录失败');
             }
-            const nextHistory = persisted.some(message => message?.id === userMessage.id)
-                ? persisted
-                : [...persisted, userMessage];
+            const kept = replacedIds.length ? persisted.filter(message => !replacedIds.includes(message?.id)) : persisted;
+            const nextHistory = kept.some(message => message?.id === userMessage.id)
+                ? kept
+                : [...kept, userMessage];
             const saveResult = await saveHistory(
                 sendContext.agentId,
                 sendContext.itemType || 'agent',
@@ -1374,6 +1431,9 @@ export const chatManager = (() => {
             // Persist the selection intent before watcher/history work. A
             // renderer reload or crash during that work must restore the
             // topic the user actually selected, not the previous durable one.
+            // 历史只读，与上面两步并行；监听启动后仍会补读一次，不会漏掉其间的改动。
+            const historyReady = Promise.resolve(getHistory(selectedItemId, selectedItemType, topicId));
+            historyReady.catch(() => {}); // 中途切走就没有人等它了
             const [, lease] = await Promise.all([
                 _saveLastOpenState(),
                 beginHistoryWatcherOperation(),
@@ -1397,7 +1457,8 @@ export const chatManager = (() => {
                 currentSelectedItem.type,
                 topicId,
                 isTopicSelectionCurrent,
-                watcherLeaseToken
+                watcherLeaseToken,
+                historyReady
             );
             if (!isTopicSelectionCurrent()) return;
             if (currentSelectedItem.type === 'group') {
@@ -1513,7 +1574,7 @@ export const chatManager = (() => {
         return nextTopics;
     }
 
-    async function loadChatHistory(itemId, itemType, topicId, ownershipGuard = null, watcherLeaseToken = null) {
+    async function loadChatHistory(itemId, itemType, topicId, ownershipGuard = null, watcherLeaseToken = null, historyReady = null) {
         const loadToken = ++activeHistoryLoadToken;
         setNextUiEmptyStateActive(false);
         projectingHistoryLoads.add(loadToken);
@@ -1576,7 +1637,7 @@ export const chatManager = (() => {
 
         let historyResult;
         try {
-            historyResult = await getHistory(itemId, itemType, topicId);
+            historyResult = await (historyReady ?? getHistory(itemId, itemType, topicId));
         } finally {
             if (loadingBubbleTimer) {
                 clearTimeout(loadingBubbleTimer);
@@ -2474,7 +2535,42 @@ export const chatManager = (() => {
             },
         };
     }
+    // 新话题还没建好或附件还在处理时按发送：等好了再发这一条，期间再按不会多发。
+    const heldSends = new Set();
+    function getSendHold() {
+        if (pendingTopicCreation?.isCurrent()) return pendingTopicCreation;
+        const scope = { itemId: currentSelectedItemRef.get()?.id, itemType: currentSelectedItemRef.get()?.type, topicId: currentTopicIdRef.get() };
+        return scope.topicId && attachedFilesRef?.processingIn?.(scope)?.length ? scope : null;
+    }
+    async function waitForSendHold(hold) {
+        const key = hold === pendingTopicCreation ? 'creating' : JSON.stringify(hold);
+        if (heldSends.has(key)) return false;
+        heldSends.add(key);
+        try {
+            if (key === 'creating') return await hold.opened;
+            const text = elements.messageInput.value;
+            const refuse = reason => {
+                uiHelper.showToastNotification(`${reason}，消息未发送，草稿已保留`, 'warning');
+                return false;
+            };
+            let processing;
+            while ((processing = attachedFilesRef.processingIn(hold)).length) {
+                const results = await Promise.all(processing);
+                if (disposed) return false;
+                if (results.includes(false)) return refuse('有附件处理失败');
+            }
+            if (!isScopeVisible(hold)) return refuse('附件处理期间切换了话题');
+            if (elements.messageInput.value !== text) return refuse('附件处理期间草稿有改动');
+            return true;
+        } finally {
+            heldSends.delete(key);
+        }
+    }
+
     async function handleSendMessage(request = null) {
+        // 快捷消息不带输入框里的草稿和附件，不用等
+        const hold = request ? null : getSendHold();
+        if (hold && !await waitForSendHold(hold)) return;
         // 兼容渲染 Surface 的文本发送能力。AI 消息快捷按钮等调用方只提交
         // 一段独立文本；将其规范化为请求对象，避免错误回退到主输入框草稿，
         // 同时禁止把输入框中尚未发送的附件混入快捷消息。
@@ -2539,6 +2635,11 @@ export const chatManager = (() => {
             if (request?.conversation) {
                 const error = new Error('独立群聊尚未接入 Surface-owned 群组 operation');
                 if (request.propagateError) throw error;
+                return;
+            }
+            // 刚编辑的内容先存完再发，主进程读到的才是新内容
+            if (await historyMutationAuthority?.settled?.({ itemId: currentSelectedItem.id, itemType: 'group', topicId: currentTopicId }) === false) {
+                uiHelper.showToastNotification('刚才的编辑没有保存成功，消息未发送', 'error');
                 return;
             }
             let groupResult;
@@ -2640,38 +2741,85 @@ export const chatManager = (() => {
         };
 
         const agentConfig = currentSelectedItem.config || currentSelectedItem;
+        const replacedMessageIds = Array.isArray(request?.replacedMessageIds) ? request.replacedMessageIds : [];
         const getExtraContextHistory = () => typeof request?.conversation?.getContextHistory === 'function'
             ? (request.conversation.getContextHistory() || [])
             : (Array.isArray(request?.contextHistory) ? request.contextHistory : []);
+        const sendScope = { itemId: sendContext.agentId, itemType: sendContext.itemType, topicId: sendContext.topicId };
+        const historyBeforeSend = sendHistoryRef.get();
+        // 主输入框发送且话题空闲时先出气泡、清空输入框；回复进行中的仍走暂挂队列。
+        let sentOptimistically = false;
+        const withdrawOptimisticSend = () => {
+            if (!retractOptimisticSend(userMessage.id)) return false;
+            restoreSentDrafts([userMessage], sendScope);
+            return true;
+        };
+        if (!request && renderTarget && typeof electronAPI.topicAdmissionSubmit === 'function'
+            && isSendContextCurrent() && input.value === rawInputSnapshot && attachedFilesRef.get() === attachedFiles
+            && !historyBeforeSend.some(message => message.isThinking || optimisticSends.has(message.id))
+            && !streamProjection?.snapshotConversation?.(sendScope)?.length) {
+            sentOptimistically = true;
+            optimisticSends.set(userMessage.id, sendScope);
+            sendHistoryRef.set([...historyBeforeSend, userMessage]);
+            rememberSentDraft(userMessage.id, { content: rawInputSnapshot, attachedFiles: [...attachedFiles] });
+            attachedFilesRef.set([]);
+            mainRendererFunctions.updateAttachmentPreview?.();
+            resetComposerInputValue(input);
+            Promise.resolve(renderTarget.renderMessage(userMessage)).then(item => {
+                // 渲染完成前已撤回或已切走话题
+                if (!isSendContextCurrent() || !sendHistoryRef.get().some(message => message.id === userMessage.id)) item?.remove?.();
+            }).catch(error => console.error('[ChatManager] Failed to render outgoing message:', error));
+            await waitForNextPaint();
+        }
+        // 刚编辑的内容先存完再发，请求里不会带旧内容
+        if (!request && await historyMutationAuthority?.settled?.(sendScope) === false) {
+            withdrawOptimisticSend();
+            uiHelper.showToastNotification('刚才的编辑没有保存成功，消息未发送，草稿已保留', 'error');
+            return;
+        }
         if (!existingCheckpoint && globalSettings.enableContextCompaction === true) {
-            const preflight = afterCompaction => preflightContextSend({
+            // 估算和压缩只看已有历史，不含刚放出的气泡。
+            const settledHistoryRef = {
+                get: () => sendHistoryRef.get().filter(message => message.id !== userMessage.id),
+                set: history => sendHistoryRef.set(optimisticSends.has(userMessage.id) ? [...history, userMessage] : history),
+            };
+            const preflight = (afterCompaction, history) => preflightContextSend({
                 electronAPI, agentConfig, context: sendContext, createRequestTextOptions, afterCompaction,
-                history: sendHistoryRef.get(), pendingMessage: userMessage,
+                history, pendingMessage: userMessage,
                 extraContextHistory: getExtraContextHistory(),
             });
             try {
-                const { shouldCompact } = await preflight(false);
-                if (!isSendContextCurrent() || request?.signal?.aborted) return;
+                const { shouldCompact } = await preflight(false, sentOptimistically ? historyBeforeSend : settledHistoryRef.get());
+                // 气泡已经放出来的，切走话题也照常发出。
+                if ((!sentOptimistically && !isSendContextCurrent()) || request?.signal?.aborted) return;
                 if (shouldCompact) {
-                    const preview = summarizeCompactionInput(sendHistoryRef.get());
+                    if (!isSendContextCurrent()) throw new Error('上下文需要先压缩，请回到该话题后重新发送');
+                    const preview = summarizeCompactionInput(settledHistoryRef.get());
                     const previewDetail = `${preview.sourceCount} 条历史 · ${preview.anchors} 个标识符锚点`
                         + (preview.openWindows ? ` · ${preview.openWindows} 个未决窗口` : '');
                     uiHelper.showToastNotification(`上下文接近容量，自动压缩中：${previewDetail}`, 'warning');
+                    let compacted;
                     try {
-                        await compactContext({
-                            scope: { itemId: sendContext.agentId, itemType: sendContext.itemType, topicId: sendContext.topicId },
-                            historyRef: sendHistoryRef, selectedRef: sendSelectedItemRef, topicRef: sendTopicIdRef,
+                        compacted = await compactContext({
+                            scope: sendScope,
+                            historyRef: settledHistoryRef, renderedHistoryRef: sendHistoryRef,
+                            selectedRef: sendSelectedItemRef, topicRef: sendTopicIdRef,
                             renderTarget, allowPendingSend: true,
+                            // 磁盘上还留着待替换的旧问答：只压缩到它之前，压缩后也不带回画面
+                            ...(replacedMessageIds.length ? { throughMessageId: sendHistoryRef.get().at(-1)?.id } : {}),
                         });
+                        if (replacedMessageIds.length && isSendContextCurrent()) {
+                            sendHistoryRef.set(sendHistoryRef.get().filter(message => !replacedMessageIds.includes(message?.id)));
+                        }
                     } catch (error) {
                         throw new Error(`自动压缩失败：${error.message}`, { cause: error });
                     }
-                    if (!isSendContextCurrent() || request?.signal?.aborted) return;
-                    await preflight(true);
-                    if (!isSendContextCurrent() || request?.signal?.aborted) return;
+                    if ((!sentOptimistically && !isSendContextCurrent()) || request?.signal?.aborted) return;
+                    await preflight(true, isSendContextCurrent() ? settledHistoryRef.get() : compacted.history);
+                    if ((!sentOptimistically && !isSendContextCurrent()) || request?.signal?.aborted) return;
                 }
             } catch (error) {
-                if (!isSendContextCurrent() || request?.signal?.aborted) return;
+                if (!withdrawOptimisticSend() && (!isSendContextCurrent() || request?.signal?.aborted)) return;
                 uiHelper.showToastNotification(`发送失败，草稿已保留：${error.message}`, 'error');
                 if (request?.propagateError) throw error;
                 return;
@@ -2724,7 +2872,7 @@ export const chatManager = (() => {
                     throw new Error(accepted?.error || accepted?.code || '消息暂挂失败');
                 }
                 if (!request) rememberSentDraft(userMessage.id, { content: rawInputSnapshot, attachedFiles: [...attachedFiles] });
-                if (isSendContextCurrent() && input.value === rawInputSnapshot
+                if (!sentOptimistically && isSendContextCurrent() && input.value === rawInputSnapshot
                     && (request || attachedFilesRef.get() === attachedFiles)) {
                     if (!request) {
                         attachedFilesRef.set([]);
@@ -2736,7 +2884,7 @@ export const chatManager = (() => {
                 notifySendState();
                 return accepted;
             } catch (error) {
-                if (isSendContextCurrent()) {
+                if (withdrawOptimisticSend() || isSendContextCurrent()) {
                     uiHelper.showToastNotification(`发送失败，草稿已保留：${error.message}`, 'error');
                 }
                 if (request?.propagateError) throw error;
@@ -2764,7 +2912,7 @@ export const chatManager = (() => {
         try {
             sendHistory = existingCheckpoint
                 ? [...sendHistoryRef.get()]
-                : await persistOutgoingUserMessage(sendContext, userMessage);
+                : await persistOutgoingUserMessage(sendContext, userMessage, replacedMessageIds);
         } catch (error) {
             // The draft is consumed only after the durable write succeeds. If
             // persistence fails, retract the optimistic projection and leave
@@ -3212,7 +3360,9 @@ export const chatManager = (() => {
             return;
         }
 
+        if (pendingTopicCreation?.isCurrent()) return; // 上一个还没建好，连点只算一次
         const currentSelectedItem = currentSelectedItemRef.get();
+        const previousTopicId = currentTopicIdRef.get();
         const creationToken = ++topicCreationGeneration;
         const creationItemGeneration = itemSelectionGeneration;
         let creationTopicGeneration = topicSelectionGeneration;
@@ -3226,6 +3376,40 @@ export const chatManager = (() => {
         };
         const itemName = currentSelectedItem.name || (itemType === 'group' ? "当前群组" : "当前助手");
         const newTopicName = `新话题 ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
+
+        // 点下先清成空白页，这时没有当前话题，发送会等到新话题建好（见 getSendHold）。
+        const creation = { isCurrent: isCreationCurrent };
+        creation.opened = new Promise(resolve => { creation.finish = resolve; });
+        pendingTopicCreation = creation;
+        const finishCreation = opened => {
+            creation.finish(opened);
+            if (pendingTopicCreation === creation) pendingTopicCreation = null;
+        };
+        // 切换话题会换上那个话题的草稿，空白页上已经打的字接在后面，不丢。
+        const keepTypedText = change => {
+            const { messageInput } = elements;
+            const typed = messageInput.value;
+            const result = change();
+            if (typed && messageInput.value !== typed) {
+                messageInput.value = messageInput.value ? `${messageInput.value}\n\n${typed}` : typed;
+                messageInput.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+            return result;
+        };
+        creationTopicGeneration = ++topicSelectionGeneration;
+        ++activeHistoryLoadToken;
+        currentTopicIdRef.set(null);
+        currentChatHistoryRef.set([]);
+        notifySelectionIntent();
+        notifySendStateChanged();
+        if (messageRenderer) {
+            messageRenderer.setCurrentTopicId(null);
+            messageRenderer.clearChat();
+        }
+        setNextUiEmptyStateActive(true, 'empty-topic');
+        document.querySelectorAll('#topicList .topic-item.active').forEach(row => {
+            row.classList.remove('active', 'active-topic-glowing');
+        });
 
         try {
             let result;
@@ -3241,22 +3425,19 @@ export const chatManager = (() => {
                 // the newly selected conversation's UI or watcher.
                 if (!isCreationCurrent()) return;
                 const watcherLease = await beginHistoryWatcherOperation();
-                if (!isCreationCurrent() || watcherLease?.stale || watcherLease?.success === false) return;
+                if (!isCreationCurrent() || watcherLease?.stale) return;
+                if (watcherLease?.success === false) throw new Error(watcherLease.error || '无法打开新话题');
                 creationTopicGeneration = ++topicSelectionGeneration;
                 ++activeHistoryLoadToken;
                 currentTopicIdRef.set(result.topicId);
                 currentChatHistoryRef.set([]);
+                messageRenderer?.setCurrentTopicId(result.topicId);
+                keepTypedText(notifySelectionIntent);
+                finishCreation(true);
                 await _saveLastOpenState();
                 if (!isCreationCurrent()) return;
                 notifySelectionCommitted();
                 notifySendStateChanged();
-
-                if (messageRenderer) {
-                    messageRenderer.setCurrentTopicId(result.topicId);
-                    messageRenderer.clearChat();
-                    // messageRenderer.renderMessage({ role: 'system', content: `新话题 "${result.topicName}" 已开始。`, timestamp: Date.now() });
-                }
-                setNextUiEmptyStateActive(true, 'empty-topic');
                 localStorage.setItem(`lastActiveTopic_${itemId}_${itemType}`, result.topicId);
 
                 // 🔧 关键修复：为新建的话题启动文件监听器
@@ -3282,11 +3463,21 @@ export const chatManager = (() => {
                 await displayTopicTimestampBubble(itemId, itemType, result.topicId);
                 // elements.messageInput.focus();
             } else {
-                uiHelper.showToastNotification(`创建新话题失败: ${result ? result.error : '未知错误'}`, 'error');
+                throw new Error(result?.error || '未知错误');
             }
         } catch (error) {
             console.error(`创建新话题时出错:`, error);
-            uiHelper.showToastNotification(`创建新话题时出错: ${error.message}`, 'error');
+            uiHelper.showToastNotification(`创建新话题失败: ${error.message}`, 'error');
+            // 还停在空白页上就回到原来的话题；已经打开新话题之后的错误只提示。
+            if (isCreationCurrent() && !currentTopicIdRef.get()) {
+                finishCreation(false);
+                await keepTypedText(() => (previousTopicId
+                    ? selectTopic(previousTopicId)
+                    : loadChatHistory(itemId, itemType, null)));
+                await topicListManager?.loadTopicList?.();
+            }
+        } finally {
+            finishCreation(false);
         }
     }
 
@@ -3540,6 +3731,7 @@ export const chatManager = (() => {
         const historyInMem = [...oldHistory];
         const oldHistoryIds = new Set(oldHistory.map(msg => msg.id));
         const newHistoryMap = new Map(newHistory.map(msg => [msg.id, msg]));
+        for (const id of [...optimisticSends.keys()]) if (newHistoryMap.has(id)) optimisticSends.delete(id);
         const protectedStreamingIds = new Set([...activeStreamingIdsAtRead, ...collectActiveIds()]);
 
         // --- Perform UI and Memory updates ---
@@ -3563,6 +3755,7 @@ export const chatManager = (() => {
         for (let index = 0; index < oldHistory.length; index++) {
             const oldMsg = oldHistory[index];
             if (protectedStreamingIds.has(oldMsg.id)
+                || optimisticSends.has(oldMsg.id)
                 || oldMsg.isThinking === true) {
                 continue; // Active local placeholders are not file-side deletions.
             }
@@ -3682,6 +3875,7 @@ export const chatManager = (() => {
         ]);
         outgoingPersistenceQueues.clear();
         pendingSendContexts.clear();
+        optimisticSends.clear();
         deferredHistorySyncs.clear();
         projectingHistoryLoads.clear();
         inFlightAttachmentMutationsByMessage.clear();
@@ -3711,6 +3905,8 @@ export const chatManager = (() => {
         cancelStreamAdmissionRelay,
         getSentDraft,
         restoreSentDrafts,
+        confirmOptimisticSend,
+        reconcileOptimisticSends,
         isCanvasAutoFillActive: () => shouldAutoFillCanvasPlaceholder,
         finishStreamAdmissionRelay,
         finishStreamContextCompaction,

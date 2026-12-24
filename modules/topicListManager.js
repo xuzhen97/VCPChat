@@ -1,6 +1,9 @@
 // modules/topicListManager.js
 
 window.topicListManager = (() => {
+    // 没设头像的 Agent 按 ID 取固定配色。
+    const defaultAvatarFor = item => window.vcpDefaultAvatar?.forItem(item)
+        || (item.type === 'group' ? 'assets/default_group_avatar.png' : 'assets/default_avatar.png');
     // --- Private Variables ---
     let topicListContainer;
     let electronAPI;
@@ -36,6 +39,18 @@ window.topicListManager = (() => {
     let topicSortMode = 'manual';
     let preferredSortMode = 'created';
     let pinnedPositions = new Map();
+    const deletingTopics = new Set(); // 确认删除后先从列表收起，键是 类型:项目:话题
+    const deletingKey = (itemType, itemId, topicId) => `${itemType}:${itemId}:${topicId}`;
+    const withoutDeleting = (topics, item) => (deletingTopics.size
+        ? topics.filter(topic => !deletingTopics.has(deletingKey(item.type, item.id, topic.id))) : topics);
+    // 用已有的列表数据收起正在删除的行，不重读配置
+    function hideDeletingTopics(itemType, itemId) {
+        const item = currentSelectedItemRef.get();
+        if (item?.id !== itemId || item?.type !== itemType || managedItemKey !== `${itemType}:${itemId}` || snapshotDirty) return;
+        displayedTopics = withoutDeleting(displayedTopics, item);
+        cleanupProgressiveTopicRendering();
+        renderTopicListProgressively(document.getElementById('topicList'), displayedTopics, item, currentTopicIdRef.get(), currentItemConfig, snapshotSearch);
+    }
     let draggingTopic = false;
     let activityDuringDrag = false;
     let stopTopicActivity = null;
@@ -612,37 +627,45 @@ window.topicListManager = (() => {
     }
 
     function markTopicReadInMemory(itemId, itemType, topicId) {
-        if (!itemId || itemType !== 'agent' || !topicId) return;
-        const key = JSON.stringify([itemType, itemId, String(topicId)]);
-        bumpTopicSummaryEpoch(key);
-        if (managedItemKey === `${itemType}:${itemId}`) {
-            for (const list of [availableTopics, currentItemConfig?.topics]) {
-                const target = Array.isArray(list) ? list.find(t => String(t?.id) === String(topicId)) : null;
-                if (target) {
-                    target.unread = false;
-                    delete target.unreadSource;
-                }
-            }
-            const li = findTopicListItem(topicId);
-            if (li) {
-                if (li.__topicData) {
-                    li.__topicData.unread = false;
-                    delete li.__topicData.unreadSource;
-                }
-                const span = li.querySelector('.message-count');
-                if (span) {
-                    span.classList.remove('has-unread', 'unread-marker-only');
-                }
-                removeTopicUnreadIndicator(li);
-            }
-            if (categoryFilter.has(unreadFilter) && !draggingTopic && !isInlineTitleEditing()) {
-                if (isTopicSurfaceVisible()) void loadTopicList();
-                else snapshotDirty = true;
+        if (topicId) markTopicsReadInMemory(itemId, itemType, [topicId]);
+    }
+
+    function markTopicsReadInMemory(itemId, itemType, topicIds) {
+        if (!itemId || itemType !== 'agent' || !topicIds.length) return;
+        const ids = new Set(topicIds.map(String));
+        for (const id of ids) {
+            const key = JSON.stringify([itemType, itemId, id]);
+            bumpTopicSummaryEpoch(key);
+            const cached = topicSummaryCache.get(key);
+            if (cached && cached.unreadCount !== 0) {
+                topicSummaryCache.set(key, { ...cached, unreadCount: 0, at: Date.now() });
             }
         }
-        const cached = topicSummaryCache.get(key);
-        if (cached && cached.unreadCount !== 0) {
-            topicSummaryCache.set(key, { ...cached, unreadCount: 0, at: Date.now() });
+        if (managedItemKey !== `${itemType}:${itemId}`) return;
+        const clear = topic => {
+            if (!topic) return;
+            topic.unread = false;
+            delete topic.unreadSource;
+        };
+        for (const list of [availableTopics, currentItemConfig?.topics]) {
+            if (!Array.isArray(list)) continue;
+            for (const topic of list) {
+                if (!ids.has(String(topic?.id))) continue;
+                clear(topic);
+                if (ids.size === 1) break;
+            }
+        }
+        const rows = ids.size === 1 ? [findTopicListItem(topicIds[0])]
+            : topicListContainer?.querySelectorAll('.topic-item') ?? [];
+        for (const li of rows) {
+            if (!li || !ids.has(li.dataset.topicId)) continue;
+            clear(li.__topicData);
+            li.querySelector('.message-count')?.classList.remove('has-unread', 'unread-marker-only');
+            removeTopicUnreadIndicator(li);
+        }
+        if (categoryFilter.has(unreadFilter) && !draggingTopic && !isInlineTitleEditing()) {
+            if (isTopicSurfaceVisible()) void loadTopicList();
+            else snapshotDirty = true;
         }
     }
 
@@ -1143,11 +1166,11 @@ window.topicListManager = (() => {
         avatarImg.classList.add('avatar');
         avatarImg.loading = 'lazy';
         avatarImg.decoding = 'async';
-        avatarImg.src = currentSelectedItem.avatarUrl ? currentSelectedItem.avatarUrl : (currentSelectedItem.type === 'group' ? 'assets/default_group_avatar.png' : 'assets/default_avatar.png');
+        avatarImg.src = currentSelectedItem.avatarUrl ? currentSelectedItem.avatarUrl : defaultAvatarFor(currentSelectedItem);
 
         const displayTopicTitle = normalizeTopicTitle(topic.name || `话题 ${topic.id}`);
         avatarImg.alt = `${currentSelectedItem.name} - ${displayTopicTitle}`;
-        avatarImg.onerror = () => { avatarImg.src = (currentSelectedItem.type === 'group' ? 'assets/default_group_avatar.png' : 'assets/default_avatar.png'); };
+        avatarImg.onerror = () => { avatarImg.src = defaultAvatarFor(currentSelectedItem); };
 
         const topicTitleDisplay = document.createElement('span');
         topicTitleDisplay.classList.add('topic-title-display');
@@ -1635,6 +1658,7 @@ window.topicListManager = (() => {
                 topicsToProcess.push(defaultAgentTopic);
             }
 
+            topicsToProcess = withoutDeleting(topicsToProcess, currentSelectedItem);
             availableTopics = [...topicsToProcess];
             currentItemConfig = itemConfigFull;
             syncCategoryFilter(itemConfigFull);
@@ -1845,7 +1869,7 @@ window.topicListManager = (() => {
         syncManageUi();
     }
 
-    function setManageMode(active) {
+    function setManageMode(active, { reload = true } = {}) {
         isManageMode = active;
         if (active) hideTopicMarkerTooltip();
         if (!active) selectedTopicIds.clear();
@@ -1854,7 +1878,7 @@ window.topicListManager = (() => {
         if (active && topicListUl?.sortableInstance) {
             topicListUl.sortableInstance.destroy();
             topicListUl.sortableInstance = null;
-        } else if (!active) {
+        } else if (!active && reload) {
             loadTopicList();
         }
 
@@ -1965,6 +1989,12 @@ window.topicListManager = (() => {
 
         let deletedCount = 0;
         let remainingTopics = availableTopics;
+        // 先收起这些行、退出管理，再逐个删；没删成的重读列表就回来了
+        const { id: deletingItemId, type: deletingItemType } = currentSelectedItem;
+        const deletingKeys = topicsToDelete.map(topic => deletingKey(deletingItemType, deletingItemId, topic.id));
+        deletingKeys.forEach(key => deletingTopics.add(key));
+        setManageMode(false, { reload: false });
+        hideDeletingTopics(deletingItemType, deletingItemId);
         let firstError = '';
         const activeTopicId = currentTopicIdRef.get();
         let activeTopicDeleted = false;
@@ -1988,7 +2018,7 @@ window.topicListManager = (() => {
 
         const deletedTopicIds = topicsToDelete.map(topic => topic.id).filter(id => !remainingTopics.some(item => item.id === id));
         if (deletedTopicIds.length) mainRendererFunctions.onTopicsDeleted?.({ itemId: currentSelectedItem.id, itemType: currentSelectedItem.type, topicIds: deletedTopicIds });
-        if (activeTopicDeleted) {
+        if (activeTopicDeleted && currentTopicIdRef.get() === activeTopicId) {
             mainRendererFunctions.handleTopicDeletion(remainingTopics, {
                 id: currentSelectedItem.id,
                 type: currentSelectedItem.type,
@@ -1997,7 +2027,8 @@ window.topicListManager = (() => {
             });
         }
 
-        setManageMode(false);
+        deletingKeys.forEach(key => deletingTopics.delete(key));
+        loadTopicList();
         if (deletedCount > 0) uiHelper.showToastNotification(`已删除 ${deletedCount} 个话题。`, 'success');
         if (firstError) uiHelper.showToastNotification(`部分话题删除失败：${firstError}`, 'error');
     }
@@ -2494,13 +2525,22 @@ window.topicListManager = (() => {
                     }
                     : null
             );
-            if (confirmed) {
+            const deleting = deletingKey(targetItemType, targetItemId, targetTopicId);
+            if (confirmed && !deletingTopics.has(deleting)) {
+                // 先收起这一行再删，没删成重读列表就回来了
+                deletingTopics.add(deleting);
+                hideDeletingTopics(targetItemType, targetItemId);
                 let result;
-                if (targetItemType === 'agent') {
-                    result = await electronAPI.deleteTopic(targetItemId, targetTopicId);
-                } else if (targetItemType === 'group') {
-                    result = await electronAPI.deleteGroupTopic(targetItemId, targetTopicId);
+                try {
+                    if (targetItemType === 'agent') {
+                        result = await electronAPI.deleteTopic(targetItemId, targetTopicId);
+                    } else if (targetItemType === 'group') {
+                        result = await electronAPI.deleteGroupTopic(targetItemId, targetTopicId);
+                    }
+                } catch (error) {
+                    result = { success: false, error: error.message };
                 }
+                deletingTopics.delete(deleting);
 
                 if (result && result.success) {
                     mainRendererFunctions.onTopicsDeleted?.({ itemId: targetItemId, itemType: targetItemType, topicIds: [targetTopicId] });
@@ -2516,6 +2556,7 @@ window.topicListManager = (() => {
                     }
                     loadTopicList();
                 } else {
+                    loadTopicList();
                     uiHelper.showToastNotification(`删除话题 "${topic.name}" 失败: ${result ? result.error : '未知错误'}`, 'error');
                 }
             }
@@ -2904,6 +2945,7 @@ window.topicListManager = (() => {
         updateTopicMessageCount,
         getTopicMeta,
         markTopicReadInMemory,
+        markTopicsReadInMemory,
         dispose
     };
 })();

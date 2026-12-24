@@ -446,23 +446,6 @@ export function createSideChatWiring({
             if (!res?.ok) throw new Error(res.message || '结晶状态更新失败');
             return res.metadata;
         },
-
-        async promptTitle(defaultLabel, hint = '') {
-            if (typeof uiHelper?.prompt === 'function') {
-                const result = await uiHelper.prompt({
-                    title: '为新分支命名',
-                    description: `这个盲点想探究什么？${hint ? ` ${hint}` : '（将作为拓扑轨上的分支名）'}`,
-                    placeholder: defaultLabel || '例如：阻抗匹配的微观机制',
-                    defaultValue: defaultLabel || '',
-                    confirmText: '开分支',
-                    cancelText: '取消',
-                    required: false
-                });
-                if (result?.cancelled || result?.canceled) return null;
-                return String(result?.value ?? result?.text ?? '').trim();
-            }
-            return String(defaultLabel || '').trim();
-        }
     };
 
     function branchLabelFallback(branchTitle, label) {
