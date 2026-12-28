@@ -92,6 +92,8 @@ module.exports = {
         blueprintGetOriginalMessageContent: invoke('blueprint:get-original-message', 'payload').roles('utility'),
         blueprintOpenExternalUrl: invoke('blueprint:open-external-url', 'payload').roles('utility'),
         blueprintMarkTopicRead: invoke('blueprint:mark-topic-read', 'payload').roles('chat', 'utility'),
+        // 主窗口/嵌入视图发送节点话题消息前，取该节点的提示词追加与模型覆盖（交给聊天核心 submit options）
+        blueprintNodeRequestOptions: invoke('blueprint:node-request-options', 'payload').roles('chat', 'utility'),
         onBlueprintEvent: on('blueprint:event').roles('utility'),
         // 主窗口桥接用（S1.2e）：在模块内部代理 topicAdmission / interruptVcpRequest，零修改 main.js
         blueprintMainBridgeReady: invoke('blueprint:main-bridge-ready').roles('chat'),

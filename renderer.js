@@ -1,11 +1,10 @@
-import { createChatHistoryPersistence } from './modules/chat/chatHistoryPersistence.js';
 import { createChatHistoryMutationAuthority } from './modules/chat/chatHistoryMutationAuthority.js';
 import { createSurfaceConversation } from './modules/chat/surfaceConversation.js';
 import { createStreamTransientHistory } from './modules/chat/streamTransientHistory.js';
 import { createMessageRenderer } from './modules/messageRenderer.js';
 import { applyUserMessageLayoutState } from './modules/renderer/domBuilder.js';
 import { createStreamProjection } from './modules/renderer/streamManager.js';
-import { createMainChatEventBridge } from './modules/renderer/mainChatEventBridge.js';
+import { unconfirmedSubmits } from './modules/renderer/unconfirmedSubmits.js';
 import { createOwnedPreloadSubscription } from './modules/renderer/ownedPreloadSubscription.js';
 import { createTopicSelectionReadiness } from './modules/renderer/topicSelectionReadiness.js';
 import { createTtsSurfaceOwner } from './modules/renderer/ttsSurfaceOwner.js';
@@ -22,13 +21,21 @@ import {
     mountAttachmentSortable,
     ensureAttachmentClientEditUid,
     seedAndReconcileMessageAttachments,
+    toMessageAttachment,
+    toComposerAttachment,
+    cloneAttachmentForCopy,
 } from './modules/renderer/attachmentSortable.js';
+import { getSharedAttachmentTransferCoordinator } from './modules/renderer/attachmentTransferCoordinator.js';
 import { mountInputOptimization } from './modules/renderer/inputOptimization.js';
 import { mountComposerContextPressure } from './modules/renderer/composerContextPressure.js';
 import { createMainChatSendOwner } from './modules/renderer/mainChatSendOwner.js';
 import { createTopicAdmissionQueueView } from './modules/renderer/topicAdmissionQueueView.js';
-import { createReturnedMessageReceiver } from './modules/renderer/returnedMessages.js';
-import { prepareTopicAdmissionSingleChat } from './modules/chat/topicAdmissionSingleChat.js';
+import { compactForCore, createCorePrepareResponder } from './modules/chat/coreReplyRequest.js';
+import { createMainChatPreview } from './modules/renderer/mainChatPreview.js';
+import { createChatCoreClient } from './modules/renderer/chatCoreClient.js';
+import { createChatCoreStatus, describeCoreNotice, showCorePause } from './modules/renderer/chatCoreStatus.js';
+import { createChatCoreFinishEffects } from './modules/renderer/chatCoreFinishEffects.js';
+import { isSideChatChildTopicId } from './modules/chat/sideChatSessionService.js';
 import { createConversationTurnNavigator } from './modules/ui-system/conversation-turn-navigator.js';
 import { createChatBackToBottom } from './modules/ui-system/chat-back-to-bottom.js';
 import { createChatComposerInset } from './modules/ui-system/chat-composer-inset.js';
@@ -40,6 +47,7 @@ const streamManager = createStreamProjection({
 });
 const messageRenderer = createMessageRenderer({
     streamManager,
+    subscribeHistoryChange: watchConversationHistory,
     renderHtmlCacheMaxEntries: 2500,
     renderHtmlCacheMaxBytes: 64 * 1024 * 1024,
 });
@@ -123,9 +131,23 @@ const mainChatStateAuthority = createMainChatStateAuthority(
     { selectedItem: initialSelectedItem, topicId: null, history: [] },
     {
         onHistoryChange: bumpConversationHistory,
-        onSelectionChange: () => composerContextPressureController?.refresh?.(),
+        onSelectionChange: () => {
+            composerContextPressureController?.refresh?.();
+            reportViewedTopic();
+        },
     }
 );
+// 主进程只用它判断“这条回复的系统通知是否多余”：把正在看的话题报上去，变了才报。
+let reportedViewedTopic = '';
+function reportViewedTopic() {
+    const selectedItem = mainChatStateAuthority.selectedItemRef.get();
+    const topicId = mainChatStateAuthority.topicIdRef.get();
+    const topic = selectedItem?.id && topicId ? { ownerType: selectedItem.type, ownerId: selectedItem.id, topicId } : null;
+    const key = JSON.stringify(topic);
+    if (key === reportedViewedTopic) return;
+    reportedViewedTopic = key;
+    (window.chatAPI || window.electronAPI)?.chatCoreViewing?.(topic);
+}
 const currentSelectedItemRef = mainChatStateAuthority.selectedItemRef;
 const currentTopicIdRef = mainChatStateAuthority.topicIdRef;
 const mainHistoryRef = mainChatStateAuthority.historyRef;
@@ -207,8 +229,8 @@ import {
     bumpConversationHistory,
     followConversationSelection,
     watchConversationCurrent,
+    watchConversationHistory,
 } from './modules/ui-system/sources/conversation-current.js';
-import { createNonStreamingEventConsumer } from './modules/renderer/nonStreamingEventConsumer.js';
 import { createChatPresentationState } from './modules/chat/chatPresentationState.js';
 
 const ttsSurfaceOwner = createTtsSurfaceOwner({
@@ -232,12 +254,7 @@ const chatRepository = createChatRepository(chatAPI);
 const historyMutationAuthority = createChatHistoryMutationAuthority({ repository: chatRepository });
 const presentationState = createChatPresentationState({ theme: document.body.classList.contains('dark-theme') ? 'dark' : 'light', activeSurface: 'main' });
 let mainChatDomRenderer = null;
-let mainChatSurface = null;
-let mainChatAdapter = null;
-let nonStreamingEventConsumer = null;
-let mainChatEventBridge = null;
-const activeGroupQueueScopes = new Set();
-const toGroupQueueScopeKey = (groupId, topicId) => (groupId && topicId ? `${groupId}::${topicId}` : '');
+let chatCoreClient = null;
 const ownedRendererSubscriptions = new Set();
 const mainChatDomListenerOwner = createDomListenerOwner();
 const topicListDomListenerOwner = createDomListenerOwner();
@@ -253,15 +270,35 @@ const mainChatAttachmentOwner = createMainChatAttachmentOwner({
     })),
     renderPreview: (files, removeAttachmentAt, previewOptions = null, pendingFiles = []) => {
         if (!previewOptions?.skipDomRebuild) {
+            const transferCoordinator = getSharedAttachmentTransferCoordinator();
             uiHelperFunctions.updateAttachmentPreview(files, attachmentPreviewArea, removeAttachmentAt, {
                 getFiles: mainChatAttachmentOwner.get,
                 pendingFiles,
+                allowSingleItemDrag: true,
                 mountSortable: (area) => mountAttachmentSortable({
                     container: area,
                     itemSelector: '.attachment-preview-item:not([aria-busy])',
                     ignoreSelector: '.file-preview-remove-btn',
                     isLocked: () => Boolean(attachFileBtn?.disabled),
                     electronAPI: chatAPI,
+                    transferCoordinator,
+                    transferEndpoint: {
+                        endpointKey: 'main-composer',
+                        surface: 'main',
+                        kind: 'composer',
+                        getScope: () => {
+                            const selected = currentSelectedItemRef.get();
+                            return {
+                                itemId: selected?.id || null,
+                                itemType: selected?.type || 'agent',
+                                topicId: currentTopicIdRef.get() || null,
+                            };
+                        },
+                        getAttachment: (i, uid) => mainChatAttachmentOwner.getAt(i, uid),
+                        canRemoveSource: () => !attachFileBtn?.disabled,
+                        removeSource: async ({ sourceIndex, sourceUid }) =>
+                            mainChatAttachmentOwner.removeByUidOrIndex(sourceIndex, sourceUid),
+                    },
                     onReorder: ({ fromIndex, toIndex, orderedUids }) => mainChatAttachmentOwner.reorder(
                         fromIndex,
                         toIndex,
@@ -325,6 +362,8 @@ const mainChatDraftOwner = createMainChatDraftOwner({
     selectedItemRef: currentSelectedItemRef,
     topicIdRef: currentTopicIdRef,
     getDefaultEmptyText: () => (chatManager?.isCanvasAutoFillActive?.() ? '{{VCPChatCanvas}}' : ''),
+    // 草稿清空后，它带着的“没等到答复的提交”记录不再用：之后再写的是新消息
+    onDraftCleared: scope => unconfirmedSubmits().forget({ ownerType: scope.itemType, ownerId: scope.itemId, topicId: scope.topicId }),
     autoResize: () => uiHelperFunctions?.autoResizeTextarea?.(messageInput),
     notifySendStateChanged: () => mainChatSendOwner?.update?.(),
     syncInputOptimization: () => {
@@ -395,6 +434,10 @@ if (window.VCPAttachmentEditHelper) {
             if (reboundCount > 0) {
                 uiHelperFunctions?.showToastNotification?.(`附件「${updatedAttachment.name}」已保存并刷新上下文提取文本`, 'success');
             } else if (orphanedTarget) {
+                if (target?.clientEditUid && mainChatAttachmentOwner.replaceByTarget({ clientEditUid: target.clientEditUid }, updatedAttachment)) {
+                    uiHelperFunctions?.showToastNotification?.(`暂存附件「${updatedAttachment.name}」已保存并热更新`, 'success');
+                    return;
+                }
                 uiHelperFunctions?.showToastNotification?.(
                     `已保存「${updatedAttachment.name}」至本地附件库，因原消息已移除未绑定到对话`,
                     'info'
@@ -443,6 +486,8 @@ if (window.VCPAttachmentEditHelper) {
             const res = await chatManager?.replaceAttachmentInMessage?.(target.messageId, target, updatedAttachment);
             if (res?.success) {
                 uiHelperFunctions?.showToastNotification?.(`附件「${updatedAttachment.name}」已保存并刷新上下文提取文本`, 'success');
+            } else if (target.clientEditUid && mainChatAttachmentOwner.replaceByTarget({ clientEditUid: target.clientEditUid }, updatedAttachment)) {
+                uiHelperFunctions?.showToastNotification?.(`暂存附件「${updatedAttachment.name}」已保存并热更新`, 'success');
             } else {
                 uiHelperFunctions?.showToastNotification?.(
                     `已保存「${updatedAttachment.name}」至本地附件库，因原消息已移除未绑定到对话`,
@@ -451,8 +496,67 @@ if (window.VCPAttachmentEditHelper) {
             }
         }
     }, chatAPI);
+    const unregisterMainComposerDropZone = getSharedAttachmentTransferCoordinator().registerDropZone({
+        resolveHit(hitEl, { clientX, clientY } = {}) {
+            if (!chatInputCard || !hitEl) return null;
+            const directHit = chatInputCard.contains(hitEl) || Boolean(attachmentPreviewArea?.contains?.(hitEl));
+            let nearHit = false;
+            if (!directHit && Number.isFinite(clientX) && Number.isFinite(clientY)) {
+                const hostArea = chatInputCard.parentElement;
+                if (hostArea?.contains?.(hitEl)) {
+                    const rect = chatInputCard.getBoundingClientRect?.();
+                    if (rect && (rect.width > 0 || rect.height > 0)) {
+                        nearHit = clientX >= rect.left - 24
+                            && clientX <= rect.right + 24
+                            && clientY >= rect.top - 18
+                            && clientY <= rect.bottom + 18;
+                    }
+                }
+            }
+            if (!directHit && !nearHit) return null;
+            const selected = currentSelectedItemRef.get();
+            const topicId = currentTopicIdRef.get();
+            const missingScope = !selected?.id || !topicId;
+            const btnLocked = Boolean(attachFileBtn?.disabled);
+            const locked = missingScope || btnLocked;
+            return {
+                endpointKey: 'main-composer',
+                surface: 'main',
+                kind: 'composer',
+                scope: {
+                    itemType: selected?.type || 'agent',
+                    itemId: selected?.id || null,
+                    topicId: topicId || null,
+                },
+                highlightElement: chatInputCard,
+                itemsContainer: attachmentPreviewArea,
+                itemSelector: '.attachment-preview-item:not([aria-busy])',
+                locked,
+                lockReason: missingScope ? '请先选择一个会话话题再投递附件' : (btnLocked ? '当前输入区暂不可变更附件' : ''),
+                onBlockedToast: msg => uiHelperFunctions?.showToastNotification?.(msg, 'warning'),
+                onErrorToast: msg => uiHelperFunctions?.showToastNotification?.(msg, 'error'),
+                async acceptTransfer({ mode: transferMode, attachment, sourceIndex, sourceUid, sourceEndpoint, insertIndex }) {
+                    const nextEntry = transferMode === 'copy'
+                        ? cloneAttachmentForCopy(attachment, { targetShape: 'composer' })
+                        : toComposerAttachment(attachment, { preserveUid: true });
+                    if (!nextEntry) return false;
+                    const inserted = mainChatAttachmentOwner.insertAt(insertIndex, [nextEntry]);
+                    if (!inserted) return false;
+                    if (transferMode === 'move' && typeof sourceEndpoint?.removeSource === 'function') {
+                        const removed = await sourceEndpoint.removeSource({ sourceIndex, sourceUid });
+                        if (removed === false) {
+                            mainChatAttachmentOwner.removeByUidOrIndex(-1, nextEntry._clientEditUid);
+                            return false;
+                        }
+                    }
+                    return true;
+                },
+            };
+        },
+    });
     ownedRendererSubscriptions.add({
         dispose() {
+            unregisterMainComposerDropZone?.();
             unregisterMainActiveTopic?.();
             unsubscribeMainAttachmentCommit?.();
         },
@@ -463,6 +567,11 @@ const hasSubstantiveComposerText = () => {
     if (!trimmed) return false;
     if (chatManager?.isCanvasAutoFillActive?.() && trimmed === '{{VCPChatCanvas}}') return false;
     return true;
+};
+const currentChatScope = () => {
+    const selected = currentSelectedItemRef.get();
+    return selected?.id && currentTopicIdRef.get()
+        ? { itemType: selected.type, itemId: selected.id, topicId: currentTopicIdRef.get() } : null;
 };
 const mainChatSendOwner = createMainChatSendOwner({
     hasDraft: () => ['agent', 'group'].includes(currentSelectedItemRef.get()?.type)
@@ -475,14 +584,10 @@ const mainChatSendOwner = createMainChatSendOwner({
     topicIdRef: currentTopicIdRef,
     streamProjection: streamManager,
     chatAPI,
-    interruptHandler,
-    getAdapter: () => mainChatAdapter,
-    onLocalStreamStop: (id, agentId, topicId) => window.itemListManager?.stopStreamActivity?.(id, agentId, topicId),
     getChatManager: () => chatManager,
-    messageRenderer,
     notify: (message, type) => uiHelperFunctions?.showToastNotification?.(message, type),
-    isGroupQueueActive: (groupId, topicId) => activeGroupQueueScopes.has(toGroupQueueScopeKey(groupId, topicId)),
-    clearGroupQueueActive: (groupId, topicId) => activeGroupQueueScopes.delete(toGroupQueueScopeKey(groupId, topicId)),
+    // 群聊进行中的一轮（聊天核心的 queues.round）：两位成员之间没有回复在流时，按钮仍是“停止”
+    getGroupRound: (groupId, topicId) => chatCoreClient?.roundOf({ itemType: 'group', itemId: groupId, topicId }) || null,
     // 发出后多久内按停止算“发错了”，连同提问一起撤回、放回输入框
     getRetractWindowMs: () => {
         const seconds = Number(mainChatSettingsOwner.get()?.stopRetractSeconds);
@@ -567,7 +672,14 @@ const forwardMessageOwner = createForwardMessageOwner({
 ownedRendererSubscriptions.add(forwardMessageOwner);
 const showForwardModal = message => forwardMessageOwner.show(message);
 
-function createOwnedInternalChatRenderer({ root, mode = 'readonly', handleSendMessage = null, conversation = null, shouldScrollToBottom = null } = {}) {
+function createOwnedInternalChatRenderer({
+    root,
+    mode = 'readonly',
+    handleSendMessage = null,
+    conversation = null,
+    shouldScrollToBottom = null,
+    isMutationBusy = null,
+} = {}) {
     if (!root?.querySelector) throw new TypeError('Internal chat renderer requires a Surface root');
     const conversationCapability = createSurfaceConversation({
         selectedItem: conversation?.selectedItem || currentSelectedItemRef.get(),
@@ -616,6 +728,8 @@ function createOwnedInternalChatRenderer({ root, mode = 'readonly', handleSendMe
     });
     const surfaceFeedback = Object.freeze({
         resolveAttachmentFileVisual: uiHelperFunctions.resolveAttachmentFileVisual,
+        createLiveReferenceBadgeElement: uiHelperFunctions.createLiveReferenceBadgeElement,
+        updateAttachmentPreview: uiHelperFunctions.updateAttachmentPreview,
         getCompiledRegex: uiHelperFunctions.getCompiledRegex,
         regexFromString: uiHelperFunctions.regexFromString,
         showToastNotification: uiHelperFunctions.showToastNotification,
@@ -626,6 +740,85 @@ function createOwnedInternalChatRenderer({ root, mode = 'readonly', handleSendMe
             scrollRoot.scrollTop = scrollRoot.scrollHeight;
         },
     });
+    const checkSideAttachmentLock = (messageId = null) => {
+        if (typeof isMutationBusy === 'function' && isMutationBusy()) {
+            return {
+                locked: true,
+                reason: '辅助对话正在生成回复，请等待流结束后再修改历史附件（按住 Ctrl 可复制拖出）',
+            };
+        }
+        if (messageId) {
+            const history = conversationCapability.historyRef.get() || [];
+            const msg = history.find(m => m?.id === messageId);
+            if (msg?.contextCompaction || msg?.vcpContextCheckpoint) {
+                return { locked: true, reason: '上下文压缩锚点不支持修改附件' };
+            }
+            const msgEl = root?.querySelector?.(`.message-item[data-message-id="${messageId}"]`);
+            if (msgEl?.classList?.contains('streaming')
+                || msgEl?.classList?.contains('thinking')
+                || msgEl?.classList?.contains('editing')
+                || msgEl?.classList?.contains('message-item-editing')
+                || msgEl?.classList?.contains('side-chat-editing')) {
+                return { locked: true, reason: '当前消息正在生成或编辑中，暂无法直接变更附件' };
+            }
+        }
+        return { locked: false, reason: '' };
+    };
+    const insertAttachmentsToSideMessage = async (messageId, incomingAttachments, {
+        insertIndex = null,
+        preserveUid = false,
+        preserveHidden = false,
+        toastMessage = null,
+    } = {}) => {
+        const selected = conversationCapability.selectedItemRef.get();
+        const topicId = conversationCapability.topicIdRef.get();
+        const history = conversationCapability.historyRef.get();
+        if (!selected?.id || !topicId || !Array.isArray(history)) {
+            return { success: false, error: '会话状态不可用' };
+        }
+        const lock = checkSideAttachmentLock(messageId);
+        if (lock.locked) {
+            surfaceFeedback.showToastNotification?.(lock.reason, 'warning');
+            return { success: false, error: lock.reason };
+        }
+        const targetMsg = history.find(m => m?.id === messageId);
+        if (!targetMsg || targetMsg.role !== 'user') {
+            return { success: false, error: '未找到目标用户消息' };
+        }
+        const normalizedList = (Array.isArray(incomingAttachments) ? incomingAttachments : [incomingAttachments])
+            .map(item => toMessageAttachment(item, { preserveUid, preserveHidden }))
+            .filter(Boolean);
+        if (normalizedList.length === 0) {
+            return { success: false, error: '没有可添加的有效附件' };
+        }
+        const commit = await historyMutationAuthority.mutate({
+            itemId: selected.id,
+            itemType: selected.type || 'agent',
+            topicId,
+            category: 'side-chat-message-attachments',
+        }, latest => latest.map(item => {
+            if (item.id !== messageId) return item;
+            const existing = Array.isArray(item.attachments) ? [...item.attachments] : [];
+            const clamped = Number.isInteger(insertIndex)
+                ? Math.max(0, Math.min(existing.length, insertIndex))
+                : existing.length;
+            existing.splice(clamped, 0, ...normalizedList);
+            return { ...item, attachments: existing };
+        }));
+        if (disposed) return { success: false, error: '视图已销毁' };
+        const updated = commit.history.find(m => m.id === messageId);
+        if (!updated) return { success: false, error: '消息不存在' };
+        conversationCapability.historyRef.set(conversationCapability.historyRef.get().map(m =>
+            m.id === messageId ? { ...m, attachments: updated.attachments, content: updated.content } : m));
+        await renderer.updateMessageUI?.(messageId, updated);
+        if (toastMessage !== false) {
+            surfaceFeedback.showToastNotification?.(
+                typeof toastMessage === 'string' ? toastMessage : `成功添加 ${normalizedList.length} 个附件`,
+                'success'
+            );
+        }
+        return { success: true, addedCount: normalizedList.length, message: updated };
+    };
     renderer.initializeMessageRenderer({
         chatRepository,
         historyMutationAuthority,
@@ -652,19 +845,125 @@ function createOwnedInternalChatRenderer({ root, mode = 'readonly', handleSendMe
         interruptHandler: null,
         messageCommands: {
             handleSendMessage,
-            removeAttachmentFromMessage: async (messageId, attachmentIndex, clientEditUid = null) => {
+            isMessageAttachmentLocked: (messageId) => checkSideAttachmentLock(messageId),
+            insertAttachmentsToMessage: insertAttachmentsToSideMessage,
+            transferAttachmentBetweenMessages: async ({
+                sourceMessageId,
+                targetMessageId,
+                sourceIndex = -1,
+                sourceUid = null,
+                attachment,
+                insertIndex = null,
+                mode: transferMode = 'move',
+            } = {}) => {
                 const selected = conversationCapability.selectedItemRef.get();
                 const topicId = conversationCapability.topicIdRef.get();
                 const history = conversationCapability.historyRef.get();
-                if (!selected?.id || !topicId || !Array.isArray(history)) return;
+                if (!selected?.id || !topicId || !Array.isArray(history)) {
+                    return { success: false, error: '会话状态不可用' };
+                }
+                if (!sourceMessageId || !targetMessageId || sourceMessageId === targetMessageId || !attachment) {
+                    return { success: false, error: '跨楼层转移参数无效' };
+                }
+                const targetLock = checkSideAttachmentLock(targetMessageId);
+                if (targetLock.locked) {
+                    surfaceFeedback.showToastNotification?.(targetLock.reason, 'warning');
+                    return { success: false, error: targetLock.reason };
+                }
+                if (transferMode === 'move') {
+                    const sourceLock = checkSideAttachmentLock(sourceMessageId);
+                    if (sourceLock.locked) {
+                        surfaceFeedback.showToastNotification?.(sourceLock.reason, 'warning');
+                        return { success: false, error: sourceLock.reason };
+                    }
+                }
+                const preparedIncoming = transferMode === 'copy'
+                    ? cloneAttachmentForCopy(attachment, { targetShape: 'message', preserveHidden: true })
+                    : toMessageAttachment(attachment, { preserveUid: true, preserveHidden: true });
+                if (!preparedIncoming) return { success: false, error: '附件格式无效' };
+
+                let sourceChanged = false;
+                let targetChanged = false;
+                let removedAtt = null;
+                const fallbackId = attachment.src || attachment.internalPath || attachment.id || attachment.name;
+                const commit = await historyMutationAuthority.mutate({
+                    itemId: selected.id,
+                    itemType: selected.type || 'agent',
+                    topicId,
+                    category: 'side-chat-message-attachments',
+                }, latest => {
+                    sourceChanged = false;
+                    targetChanged = false;
+                    removedAtt = null;
+                    const afterRemove = transferMode === 'move'
+                        ? latest.map((item) => {
+                            if (item.id !== sourceMessageId || !Array.isArray(item.attachments)) return item;
+                            const nextAtts = [...item.attachments];
+                            let idx = sourceUid
+                                ? nextAtts.findIndex(a => (a?._clientEditUid || a?._fileManagerData?._clientEditUid) === sourceUid)
+                                : -1;
+                            if (idx < 0 && sourceIndex >= 0 && sourceIndex < nextAtts.length) {
+                                const cand = nextAtts[sourceIndex];
+                                if ((cand?.src || cand?.internalPath || cand?.id || cand?.name) === fallbackId) idx = sourceIndex;
+                            }
+                            if (idx < 0) {
+                                idx = nextAtts.findIndex(a => (a?.src || a?.internalPath || a?.id || a?.name) === fallbackId);
+                            }
+                            if (idx < 0) return item;
+                            [removedAtt] = nextAtts.splice(idx, 1);
+                            sourceChanged = true;
+                            return { ...item, attachments: nextAtts };
+                        })
+                        : latest;
+                    if (transferMode === 'move' && !sourceChanged) return latest;
+                    const finalIncoming = (transferMode === 'move' && removedAtt)
+                        ? toMessageAttachment(removedAtt, { preserveUid: true, preserveHidden: true })
+                        : preparedIncoming;
+                    return afterRemove.map((item) => {
+                        if (item.id !== targetMessageId) return item;
+                        const existing = Array.isArray(item.attachments) ? [...item.attachments] : [];
+                        const clamped = Number.isInteger(insertIndex)
+                            ? Math.max(0, Math.min(existing.length, insertIndex))
+                            : existing.length;
+                        existing.splice(clamped, 0, finalIncoming);
+                        targetChanged = true;
+                        return { ...item, attachments: existing };
+                    });
+                });
+                if (disposed || !targetChanged) return { success: false, error: '未执行变更' };
+                const updatedSource = commit.history.find(m => m.id === sourceMessageId);
+                const updatedTarget = commit.history.find(m => m.id === targetMessageId);
+                conversationCapability.historyRef.set(conversationCapability.historyRef.get().map((m) => {
+                    if (updatedSource && m.id === sourceMessageId) return { ...m, attachments: updatedSource.attachments, content: updatedSource.content };
+                    if (updatedTarget && m.id === targetMessageId) return { ...m, attachments: updatedTarget.attachments, content: updatedTarget.content };
+                    return m;
+                }));
+                if (updatedSource && transferMode === 'move') await renderer.updateMessageUI?.(sourceMessageId, updatedSource);
+                if (updatedTarget) await renderer.updateMessageUI?.(targetMessageId, updatedTarget);
+                surfaceFeedback.showToastNotification?.(
+                    transferMode === 'copy' ? '已复制附件到目标楼层' : '已移动附件到目标楼层',
+                    'success'
+                );
+                return { success: true, mode: transferMode };
+            },
+            removeAttachmentFromMessage: async (messageId, attachmentIndex, clientEditUid = null) => {
+                const lock = checkSideAttachmentLock(messageId);
+                if (lock.locked) {
+                    surfaceFeedback.showToastNotification?.(lock.reason, 'warning');
+                    return { success: false, error: lock.reason };
+                }
+                const selected = conversationCapability.selectedItemRef.get();
+                const topicId = conversationCapability.topicIdRef.get();
+                const history = conversationCapability.historyRef.get();
+                if (!selected?.id || !topicId || !Array.isArray(history)) return { success: false };
                 const msg = history.find(m => m.id === messageId);
-                if (!Array.isArray(msg?.attachments)) return;
+                if (!Array.isArray(msg?.attachments)) return { success: false };
                 const byUidIdx = clientEditUid
                     ? msg.attachments.findIndex(a => (a?._clientEditUid || a?._fileManagerData?._clientEditUid) === clientEditUid)
                     : -1;
                 const resolvedSlot = byUidIdx >= 0 ? byUidIdx : attachmentIndex;
                 const attToRemove = msg.attachments[resolvedSlot];
-                if (!attToRemove) return;
+                if (!attToRemove) return { success: false };
                 const targetUid = clientEditUid || attToRemove._clientEditUid || attToRemove._fileManagerData?._clientEditUid || '';
                 const fallbackIdentity = attToRemove.src || attToRemove.internalPath || attToRemove.id || attToRemove.name;
                 const commit = await historyMutationAuthority.mutate({
@@ -692,15 +991,21 @@ function createOwnedInternalChatRenderer({ root, mode = 'readonly', handleSendMe
                     nextAttachments.splice(idx, 1);
                     return { ...item, attachments: nextAttachments };
                 }));
-                if (disposed) return;
+                if (disposed) return { success: false };
                 const updated = commit.history.find(m => m.id === messageId);
-                if (!updated) return;
+                if (!updated) return { success: false };
                 conversationCapability.historyRef.set(conversationCapability.historyRef.get().map(m =>
                     m.id === messageId ? { ...m, attachments: updated.attachments, content: updated.content } : m));
                 await renderer.updateMessageUI?.(messageId, updated);
                 surfaceFeedback.showToastNotification?.('附件已移除', 'success');
+                return { success: true, message: updated };
             },
             toggleAttachmentVisibilityInMessage: async (messageId, attachmentIndex, targetHidden = null, clientEditUid = null) => {
+                const lock = checkSideAttachmentLock(messageId);
+                if (lock.locked) {
+                    surfaceFeedback.showToastNotification?.(lock.reason, 'warning');
+                    return { success: false, error: lock.reason };
+                }
                 const selected = conversationCapability.selectedItemRef.get();
                 const topicId = conversationCapability.topicIdRef.get();
                 const history = conversationCapability.historyRef.get();
@@ -821,6 +1126,10 @@ function createOwnedInternalChatRenderer({ root, mode = 'readonly', handleSendMe
                 return { success: true, replacedCount: changedCount, message: updated };
             },
             reorderAttachmentsInMessage: async (messageId, { fromIndex = -1, toIndex = -1, orderedUids = [] } = {}) => {
+                const lock = checkSideAttachmentLock(messageId);
+                if (lock.locked) {
+                    return { success: false, error: lock.reason };
+                }
                 const selected = conversationCapability.selectedItemRef.get();
                 const topicId = conversationCapability.topicIdRef.get();
                 const history = conversationCapability.historyRef.get();
@@ -867,6 +1176,7 @@ function createOwnedInternalChatRenderer({ root, mode = 'readonly', handleSendMe
         renderer,
         mode,
         conversation: conversationCapability,
+        insertAttachmentsToMessage: insertAttachmentsToSideMessage,
         async dispose() {
             if (disposed) return;
             disposed = true;
@@ -995,6 +1305,7 @@ mainChatSettingsPresentationOwner.configureStartup({
                 displaySettingsForItem: () => window.settingsManager ? window.settingsManager.displaySettingsForItem() : console.error('[GroupRenderer] settingsManager not available'),
                 loadTopicList: () => window.topicListManager ? window.topicListManager.loadTopicList() : console.error('[GroupRenderer] topicListManager not available'),
                 getAttachedFiles: mainChatAttachmentOwner.get,
+                unconfirmedSubmits: unconfirmedSubmits(),
                 clearAttachedFiles: mainChatAttachmentOwner.clear,
                 updateAttachmentPreview: mainChatAttachmentOwner.syncPreview,
                 setCroppedFile: uiHelperFunctions.setCroppedFile,
@@ -1021,7 +1332,6 @@ mainChatSettingsPresentationOwner.configureStartup({
     if (messageRenderer) {
         interruptHandler.initialize(chatAPI);
 
-        const historyPersistence = createChatHistoryPersistence(chatRepository);
         const transientStreamHistory = createStreamTransientHistory({
             repository: chatRepository,
             currentHistory: { get: mainHistoryRef.get, replace: mainHistoryRef.set },
@@ -1047,6 +1357,9 @@ mainChatSettingsPresentationOwner.configureStartup({
             messageCommands: {
                 processFilesData: (...args) => chatManager.processFilesData(...args),
                 addAttachmentsToMessage: (...args) => chatManager.addAttachmentsToMessage(...args),
+                insertAttachmentsToMessage: (...args) => chatManager.insertAttachmentsToMessage(...args),
+                transferAttachmentBetweenMessages: (...args) => chatManager.transferAttachmentBetweenMessages(...args),
+                isMessageAttachmentLocked: (...args) => chatManager.isMessageAttachmentLocked(...args),
                 removeAttachmentFromMessage: (...args) => chatManager.removeAttachmentFromMessage(...args),
                 toggleAttachmentVisibilityInMessage: (...args) => chatManager.toggleAttachmentVisibilityInMessage(...args),
                 replaceAttachmentInMessage: (...args) => chatManager.replaceAttachmentInMessage(...args),
@@ -1055,11 +1368,8 @@ mainChatSettingsPresentationOwner.configureStartup({
                 handleSendMessage: (...args) => chatManager.handleSendMessage(...args),
                 updateSendButtonState: mainChatSendOwner.update,
             },
-            summarizeTopicFromMessages: (messages, agentName) => {
-                if (typeof window.summarizeTopicFromMessages === 'function') return window.summarizeTopicFromMessages(messages, agentName);
-                console.error('[MessageRenderer] summarizeTopicFromMessages function not found on window scope.');
-                return null;
-            },
+            // 主窗口的话题命名在主进程（topicAutoTitle）；这一项只为满足渲染依赖的形状。
+            summarizeTopicFromMessages: async () => null,
             handleCreateBranch: selectedMessage => chatManager?.handleCreateBranch(selectedMessage),
         };
         const mainComposition = createMainChatComposition({
@@ -1068,31 +1378,13 @@ mainChatSettingsPresentationOwner.configureStartup({
             messageRenderer,
             streamProjection: streamManager,
             chatRepository,
-            historyPersistence,
             presentationState,
             renderDependencies,
             chatManager,
-            flowlockManager: window.flowlockManager,
             currentSelection: currentSelectedItemRef.get,
             currentTopicId: currentTopicIdRef.get,
             chatWindow: window,
             interrupt: mainChatSendOwner.interrupt,
-            dispatchTerminal: detail => window.dispatchEvent(new CustomEvent('vcp-chat-stream-terminal', { detail })),
-            notifySendStateChanged: (...args) => {
-                mainChatSendOwner.update(...args);
-                composerContextPressureController?.refresh?.();
-            },
-            onLiveStreamPressure: payload => composerContextPressureController?.setLiveStream?.(payload),
-            onOperationSettled: detail => {
-                if (!detail?.context) return;
-                window.itemListManager?.consumeStreamActivityEvent?.({
-                    type: 'end',
-                    messageId: detail.messageId,
-                    streamOperationId: detail.streamOperationId,
-                    context: detail.context,
-                });
-            },
-
             showForwardModal,
             provideCapabilities: window.VCPNextShellController?.provideChatCapabilities,
             capabilitySnapshot: () => Object.freeze({
@@ -1102,11 +1394,6 @@ mainChatSettingsPresentationOwner.configureStartup({
             settings: mainChatSettingsOwner,
             createInternalRenderer: createOwnedInternalChatRenderer,
             disposeCapabilities: async () => {
-                activeGroupQueueScopes.clear();
-                await mainChatEventBridge?.dispose?.();
-                mainChatEventBridge = null;
-                await nonStreamingEventConsumer?.dispose?.();
-                nonStreamingEventConsumer = null;
                 releaseNextUiChatCapabilities?.();
                 releaseNextUiChatCapabilities = null;
                 const subscriptions = [...ownedRendererSubscriptions].reverse();
@@ -1120,23 +1407,7 @@ mainChatSettingsPresentationOwner.configureStartup({
                 }
             },
         });
-        mainChatAdapter = mainComposition.adapter;
-        mainChatSurface = mainChatAdapter.surface;
-        mainChatDomRenderer = mainChatAdapter.domRenderer;
-        nonStreamingEventConsumer = createNonStreamingEventConsumer({
-            renderTarget: mainChatDomRenderer,
-            messageRenderer,
-            viewAuthority: { isCurrent: isContextForCurrentChat },
-            disposeStream: (messageId, reason) => mainChatAdapter?.disposeStream?.(messageId, reason),
-            streamProjection: streamManager,
-            onGroupQueueStateChange: ({ groupId, topicId, active }) => {
-                const key = toGroupQueueScopeKey(groupId, topicId);
-                if (!key) return;
-                if (active) activeGroupQueueScopes.add(key);
-                else activeGroupQueueScopes.delete(key);
-            },
-            notifySendStateChanged: mainChatSendOwner.update,
-        });
+        mainChatDomRenderer = mainComposition.domRenderer;
         releaseNextUiChatCapabilities = mainComposition.releaseCapabilities;
 
     } else {
@@ -1223,6 +1494,12 @@ mainChatSettingsPresentationOwner.configureStartup({
             outlineScope: () => [currentSelectedItemRef.get()?.id, currentTopicIdRef.get()],
             readOutline: (...args) => chatAPI.getTopicOutline(...args),
             releaseFollow: () => uiHelperFunctions.releaseChatScrollFollow?.(),
+            bookmarkIO: chatAPI.setTurnMark && {
+                type: () => currentSelectedItemRef.get()?.type,
+                read: scope => chatAPI.getTurnMarks(scope),
+                write: (scope, id, color) => chatAPI.setTurnMark(scope, id, color),
+                error: () => uiHelperFunctions.showToastNotification('楼层标记读写失败，请检查话题目录和 bookmarks.json。', 'error'),
+            },
             onJumpUnavailable: () => uiHelperFunctions.showToastNotification('目标楼层尚未就绪或已变更，请稍后重试。', 'info'),
             onJump: ({ id, assistantIds }) => {
                 const selected = currentSelectedItemRef.get();
@@ -1397,21 +1674,6 @@ mainChatSettingsPresentationOwner.configureStartup({
     auxiliaryEventOwner.mount();
     ownedRendererSubscriptions.add(auxiliaryEventOwner);
 
-    mainChatEventBridge = createMainChatEventBridge({
-        chatAPI,
-        acceptStreamEvent: eventData => {
-            // 侧栏说话状态必须先于当前会话路由更新，后台 Agent/群聊也能保持可见。
-            window.itemListManager?.consumeStreamActivityEvent?.(eventData);
-            try {
-                composerContextPressureController?.acceptPressureEvent(eventData);
-            } catch (error) {
-                console.warn('[ContextPressure] 更新读数失败', error);
-            }
-            return mainChatAdapter?.acceptStreamEvent(eventData) === true;
-        },
-        consumeNonStreamingEvent: eventData => nonStreamingEventConsumer?.consume(eventData),
-    });
-
     // Initialize TopicListManager
     if (window.topicListManager) {
         window.topicListManager.init({
@@ -1469,7 +1731,6 @@ mainChatSettingsPresentationOwner.configureStartup({
             chatRepository,
             historyMutationAuthority,
             flowlockManager: window.flowlockManager,
-            streamConsumerRegistry: mainChatAdapter?.streamRoutes,
             chatDomRenderer: mainChatDomRenderer,
             electronAPI: chatAPI,
             uiHelper: uiHelperFunctions,
@@ -1531,7 +1792,7 @@ mainChatSettingsPresentationOwner.configureStartup({
                         chatManager.hasActiveWork?.()
                         || workspaceSidePaneController?.hasActiveChatWork?.()
                         || (streamManager?.getStreamDiagnostics?.()?.activeMessageIds?.length > 0)
-                        || activeGroupQueueScopes.size > 0
+                        || Boolean(chatCoreClient?.roundOf(currentChatScope()))
                     );
                     const result = await chatAPI.requestMainWindowClose(hasRendererActive ? 'busy' : 'idle');
                     if (result === 'hidden' || result === 'quitting') return true;
@@ -1623,6 +1884,133 @@ mainChatSettingsPresentationOwner.configureStartup({
         console.error('[RENDERER_INIT] settingsManager module not found!');
     }
 
+    // 聊天核心的视图订阅、排队行与回复后的附带效果。在恢复上次话题之前调用：
+    // 这样选中话题的那一刻就能订阅，进行中的回复不用等整段历史渲染完。
+    const startChatCore = () => {
+        const admissionQueueView = createTopicAdmissionQueueView({
+            parent: chatInputCard,
+            before: chatInputCard.firstChild,
+            api: chatAPI,
+            getScope: () => {
+                const selected = currentSelectedItemRef.get();
+                return selected?.id && currentTopicIdRef.get() ? {
+                    itemType: selected.type, itemId: selected.id, topicId: currentTopicIdRef.get(),
+                } : null;
+            },
+            notify: (message, type) => uiHelperFunctions.showToastNotification(message, type),
+        });
+        const syncAdmissionHistory = async (scope, syncOptions = undefined) => {
+            const selected = currentSelectedItemRef.get();
+            if (selected?.id === scope.itemId && selected.type === scope.itemType
+                && currentTopicIdRef.get() === scope.topicId) {
+                await chatManager.syncHistoryFromFile(scope.itemId, scope.itemType, scope.topicId, syncOptions);
+            }
+        };
+        // 核心进程不在运行时：输入框上方写明现状，发送先拦下、草稿不动；恢复后这一行自行撤掉。
+        const chatCoreStatus = createChatCoreStatus({
+            api: chatAPI,
+            onChange: state => {
+                const notice = describeCoreNotice(state);
+                admissionQueueView.setNotice(notice && { ...notice, onAction: () => chatCoreStatus.retry() });
+                showCorePause(chatMessagesDiv, Boolean(notice)); // 还在回复中的气泡停在原处
+            },
+        });
+        chatManager.setSendGate(chatCoreStatus.sendRefusal);
+        ownedRendererSubscriptions.add(chatCoreStatus);
+        // 聊天核心：单聊与群聊的排队、请求、收流与保存都在 Rust；这里订阅视图，核心要先压缩单聊上下文时由这里压缩。
+        const preview = createMainChatPreview({
+            root: chatMessagesDiv, input: messageInput, manager: chatManager,
+            render: message => messageRenderer.renderMessage(message, false),
+            selected: currentSelectedItemRef.get, history: mainHistoryRef.get,
+            showRows: entries => {
+                const scope = currentChatScope();
+                if (scope) admissionQueueView.setCore(scope, entries);
+            },
+            update: () => mainChatSendOwner.update(),
+            command: (name, body) => chatAPI.chatCoreCommand(name, body),
+        });
+        chatManager.setPreview(preview);
+        chatCoreClient = createChatCoreClient({
+            preview,
+            api: chatAPI,
+            getScope: currentChatScope,
+            describe: (scope, speaker) => {
+                // 群聊的发言成员：名字与头像取成员自己的配置
+                if (speaker && scope?.itemType === 'group') return window.GroupRenderer?.describeMember?.(speaker) || null;
+                const selected = currentSelectedItemRef.get();
+                const config = selected?.config || selected || {};
+                return {
+                    name: config.name || selected?.name,
+                    avatarUrl: config.avatarUrl || selected?.avatarUrl,
+                    avatarColor: config.avatarCalculatedColor || config.avatarColor,
+                };
+            },
+            stream: streamManager,
+            history: {
+                sync: scope => syncAdmissionHistory(scope),
+                confirm: (scope, message) => chatManager.confirmOptimisticSend(scope, message),
+                shows: (scope, change) => chatManager.showsHistoryChange(scope, change),
+                reconcile: entries => chatManager.reconcileOptimisticSends(entries),
+                // 刚选中的话题：历史首批上屏后才接回复气泡
+                ready: () => chatManager.whenHistoryAttachable(),
+                remove: id => messageRenderer.removeMessageById(id, false),
+                // 核心按标识删掉的消息（群聊重做换下的那一条）：在前台就地拿掉，不在前台的下次进入时读到的已是新历史
+                drop(scope, ids) {
+                    const now = currentChatScope();
+                    if (now?.itemId === scope.itemId && now.itemType === scope.itemType && now.topicId === scope.topicId) {
+                        for (const id of ids) messageRenderer.removeMessageById(id, false);
+                    }
+                    return true;
+                },
+            },
+            queue: { set: (scope, entries) => preview.setRows(entries) },
+            returned: { restore: preview.restore, flush: mainChatDraftOwner.saveChanges },
+            // 辅助对话的子话题不在话题列表里，它的回复不点亮列表上的活动标记
+            onActivity: event => {
+                if (!isSideChatChildTopicId(event.context?.topicId)) window.itemListManager?.consumeStreamActivityEvent?.(event);
+            },
+            onChange: () => mainChatSendOwner.update(),
+            onRound: (scope, round) => window.GroupRenderer?.showRound?.(scope, round),
+        });
+        // 回复结束后窗口只刷新显示：表情、话题条数与上下文读数。命名、通知、心流锁在主进程。
+        const chatCoreFinishEffects = createChatCoreFinishEffects({
+            api: chatAPI, repository: chatRepository,
+            getSelectedItem: currentSelectedItemRef.get, setSelectedItem: currentSelectedItemRef.set,
+            getTopicId: currentTopicIdRef.get,
+            getTopicList: () => window.topicListManager,
+            getPressure: () => composerContextPressureController,
+        });
+        ownedRendererSubscriptions.add(chatCoreFinishEffects);
+        chatCoreClient.onTurn(chatCoreFinishEffects.onLive);
+        // 请求体由核心自己组装；它判断上下文放不下时让窗口先压缩，话题不在前台也照常进行。
+        const answerCorePrepare = createCorePrepareResponder({
+            api: chatAPI,
+            reportError: (label, error) => console.error(label, error),
+            prepare: request => compactForCore({ request, api: chatAPI, compact: chatManager.compactForCoreReply }),
+        });
+        const stopCorePrepare = chatAPI.onChatCorePrepare(answerCorePrepare);
+        // 刷新窗口前核心已经在等的压缩，这里接着做。
+        chatAPI.chatCoreWaiting().then(requests => requests?.forEach?.(answerCorePrepare))
+            .catch(error => console.error('[ChatCore] waiting requests', error));
+        const stopAdmissionAdvance = () => { stopCorePrepare?.(); chatCoreClient.dispose(); };
+        chatCoreClient.watch();
+        const followSelection = () => {
+            admissionQueueView.selectionChanged();
+            chatCoreClient.watch();
+        };
+        // 选中话题的那一刻就换订阅，不等历史渲染完：几百条消息的话题要好几秒，进行中的回复不该等那么久才出现。
+        const stopAdmissionIntent = chatManager.onSelectionIntent(followSelection);
+        const stopAdmissionSelection = chatManager.onSelectionChange(followSelection);
+        ownedRendererSubscriptions.add({
+            dispose() {
+                stopAdmissionIntent();
+                stopAdmissionSelection();
+                stopAdmissionAdvance();
+                admissionQueueView.dispose();
+            },
+        });
+    };
+
     try {
         setupChatPresentationQuickSwitcher();
         try {
@@ -1634,6 +2022,7 @@ mainChatSettingsPresentationOwner.configureStartup({
         }
         await window.itemListManager.loadItems(); // Load both agents and groups
         await mainChatDraftOwner.hydrate();
+        startChatCore();
         await chatManager.restoreLastOpenState(getGlobalSettings());
 
         // Initialize UI Manager after settings are loaded to ensure correct theme, widths, etc.
@@ -1874,147 +2263,16 @@ mainChatSettingsPresentationOwner.configureStartup({
     // --- TTS Audio Playback and Visuals ---
     ttsSurfaceOwner.mount();
     ownedRendererSubscriptions.add({ dispose: () => ttsSurfaceOwner.dispose() });
-    // --- File Watcher Listener ---
-    ownedRendererSubscriptions.add(createOwnedPreloadSubscription({
-        subscribe: chatAPI.onHistoryFileUpdated,
-        consume: async ({ agentId, topicId, path }, lifecycle) => {
-        const selectedItem = currentSelectedItemRef.get();
-        if (selectedItem?.id === agentId && currentTopicIdRef.get() === topicId) {
-            console.log('[Renderer] Active chat history was modified externally. Syncing...');
-            if (!lifecycle.isActive()) return;
-            uiHelperFunctions.showToastNotification("聊天记录已同步。", "info");
-            if (chatManager && typeof chatManager.syncHistoryFromFile === 'function') {
-                await chatManager.syncHistoryFromFile(agentId, selectedItem.type, topicId);
-                if (lifecycle.isActive() && currentSelectedItemRef.get()?.id === agentId && currentTopicIdRef.get() === topicId) {
-                    conversationTurnNavigator?.invalidateOutline();
-                }
-            }
-        }
-        },
-    }));
 
-    const admissionQueueView = createTopicAdmissionQueueView({
-        parent: chatInputCard,
-        before: chatInputCard.firstChild,
-        api: chatAPI,
-        getScope: () => {
-            const selected = currentSelectedItemRef.get();
-            return selected?.id && currentTopicIdRef.get() ? {
-                itemType: selected.type, itemId: selected.id, topicId: currentTopicIdRef.get(),
-            } : null;
-        },
-        notify: (message, type) => uiHelperFunctions.showToastNotification(message, type),
-    });
-    const returnedMessages = createReturnedMessageReceiver({
-        api: chatAPI, restore: chatManager.restoreSentDrafts, flush: mainChatDraftOwner.flushChanges,
-    });
-    const syncAdmissionHistory = async (scope, syncOptions = undefined) => {
-        const selected = currentSelectedItemRef.get();
-        if (selected?.id === scope.itemId && selected.type === scope.itemType
-            && currentTopicIdRef.get() === scope.topicId) {
-            await chatManager.syncHistoryFromFile(scope.itemId, scope.itemType, scope.topicId, syncOptions);
-        }
-    };
-    const stopAdmissionCommitted = chatAPI.onTopicAdmissionCommitted(({ scope, message }) => {
-        // 气泡已经在了，用主进程带回的那条核对即可。
-        if (chatManager.confirmOptimisticSend(scope, message)) return;
-        syncAdmissionHistory(scope).catch(error => console.error('[Admission] sync failed', error));
-    });
-    const stopAdmissionOptimistic = chatAPI.onTopicAdmissionChanged(chatManager.reconcileOptimisticSends);
-    const stopAdmissionAdvance = chatAPI.onTopicAdmissionAdvance(request => {
-        void (async () => {
-            let acknowledged = false;
-            let placeholder = null;
-            let streaming = false;
-            const isVisible = () => {
-                const selected = currentSelectedItemRef.get();
-                return selected?.id === request.scope.itemId && selected.type === request.scope.itemType
-                    && currentTopicIdRef.get() === request.scope.topicId;
-            };
-            const removeThinking = async () => {
-                if (placeholder && isVisible()
-                    && mainHistoryRef.get().some(message => message.id === placeholder.id && message.isThinking)) {
-                    await messageRenderer.removeMessageById(placeholder.id, false);
-                }
-            };
-            try {
-                const operation = await prepareTopicAdmissionSingleChat({
-                    request, api: chatAPI, settings: mainChatSettingsOwner.get(),
-                    createRequestTextOptions: chatManager.createRequestTextOptions,
-                    persistAssistant: async (scope, message) => {
-                        const result = await chatRepository.persistAssistant(scope, message);
-                        if (!result?.success) throw new Error(result?.error || '终稿保存失败');
-                        return result;
-                    },
-                    onStarting: async value => {
-                        placeholder = value.message;
-                        streaming = value.streaming;
-                        // 要回的那条已在界面上时，不为它重读整份历史。
-                        if (!mainHistoryRef.get().some(message => message.id === request.messageId)) {
-                            await syncAdmissionHistory(request.scope);
-                        }
-                        if (streaming) {
-                            await mainChatAdapter.startStream({ ...placeholder, streamOperationId: placeholder.id });
-                        } else if (isVisible()) {
-                            mainHistoryRef.set([...mainHistoryRef.get(), placeholder]);
-                            const item = await messageRenderer.renderMessage(placeholder);
-                            if (!isVisible()) item?.remove?.();
-                        }
-                        mainChatSendOwner.update();
-                    },
-                    onCommitted: async scope => {
-                        if (!streaming) await removeThinking();
-                        await syncAdmissionHistory(scope, (!streaming && placeholder?.id)
-                            ? { autoRepairMessageId: placeholder.id }
-                            : undefined);
-                    },
-                    onFinalized: event => window.flowlockManager?.handleFinalizedMessage?.(event),
-                });
-                const receipt = await chatAPI.topicAdmissionAck(request.token);
-                if (!receipt?.success) return;
-                acknowledged = true;
-                window.flowlockManager?.adoptRelayMessage?.(
-                    request.scope.itemId, request.scope.topicId, operation.messageId, request.relayFrom);
-                await operation.start();
-            } catch (error) {
-                const detail = error.message || String(error);
-                if (placeholder) {
-                    if (streaming) {
-                        mainChatAdapter.acceptStreamEvent({
-                            type: 'error', messageId: placeholder.id, context: placeholder.context, error: detail,
-                        });
-                    } else {
-                        await removeThinking();
-                    }
-                    mainChatSendOwner.update();
-                }
-                // ACK transfers execution ownership; rejection after this point is not proof of no dispatch.
-                if (acknowledged) await chatAPI.topicAdmissionUncertain(request.scope, request.token, detail);
-                else await chatAPI.topicAdmissionAck(request.token, detail);
-                console.error('[Admission] advance paused', error);
-            }
-        })().catch(error => console.error('[Admission] failure reporting failed', error));
-    });
-    const stopAdmissionSelection = chatManager.onSelectionChange(() => admissionQueueView.selectionChanged());
-    ownedRendererSubscriptions.add({
-        dispose() {
-            stopAdmissionSelection();
-            stopAdmissionCommitted();
-            stopAdmissionOptimistic?.();
-            stopAdmissionAdvance();
-            admissionQueueView.dispose();
-            returnedMessages.dispose();
-        },
-    });
-    admissionQueueView.refresh().catch(error => console.error('[Admission] queue load failed', error));
-    returnedMessages.refresh().catch(error => console.error('[Admission] returned messages', error));
+    // 订阅在恢复上次话题之前就开始了；那一步失败时在这里补上。
+    if (!chatCoreClient) startChatCore();
+    // 到这里侧栏页签、话题列表等都已接好才公开：外部（验收脚本、插件）把它当作“窗口启动完成”的标志。
+    window.chatCoreClient = chatCoreClient;
 
     // --- Initialize Flowlock Module ---
     if (window.initializeFlowlockIntegration) {
         window.initializeFlowlockIntegration({
             chatManager,
-            historyMutationAuthority,
-            settings: mainChatSettingsOwner,
             listenerOwner: mainChatDomListenerOwner,
         });
         console.log('[Renderer] Flowlock integration initialized.');
@@ -2022,8 +2280,7 @@ mainChatSettingsPresentationOwner.configureStartup({
         console.warn('[Renderer] Flowlock integration function not found.');
     }
 
-    // Flowlock command/request ownership is provided by MainChatFlowlockOwner.
-
+    // 插件对输入框的远程指令由 MainChatFlowlockOwner 处理；心流锁的启停在主进程。
 
     // 蓝图嵌入模式（main.html?embed=blueprint）：不抢主窗口 Flowlock 单例控制权
     const isBlueprintEmbedMode = typeof window !== 'undefined'
@@ -2034,8 +2291,6 @@ mainChatSettingsPresentationOwner.configureStartup({
     if (!isBlueprintEmbedMode) {
         const flowlockOwner = createMainChatFlowlockOwner({
             subscriptions: { command: chatAPI?.onFlowlockCommand, request: chatAPI?.onFlowlockRequest },
-            flowlockManager: window.flowlockManager,
-            getSelectedItem: currentSelectedItemRef.get,
             messageInput,
             uiHelperFunctions: window.uiHelperFunctions,
             sendResponse: (commandData, responseData) => {

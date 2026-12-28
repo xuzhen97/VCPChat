@@ -1,6 +1,6 @@
 # VCPChat 项目文件目录结构
 
-> 自动生成于：2026-12-25 13:01:03  
+> 自动生成于：2026-12-27 17:46:30  
 
 > 项目根目录：`H:\VCP\VCPMain\VCPChat`  
 
@@ -10,27 +10,27 @@
 
 ## 文件统计
 
-- **总目录数**：275
-- **总文件数**：2291
+- **总目录数**：279
+- **总文件数**：2313
 - **文件类型数**：23
 
 | 类型 | 扩展名 | 数量 |
 | :--- | :--- | ---: |
-| JavaScript | `.js` | 1437 |
-| CSS | `.css` | 218 |
-| Rust | `.rs` | 165 |
-| JSON | `.json` | 164 |
-| Markdown | `.md` | 78 |
+| JavaScript | `.js` | 1424 |
+| CSS | `.css` | 216 |
+| Rust | `.rs` | 203 |
+| JSON | `.json` | 166 |
+| Markdown | `.md` | 77 |
 | HTML | `.html` | 61 |
 | Python | `.py` | 37 |
 | JavaScript (CommonJS) | `.cjs` | 34 |
 | JavaScript (ESM) | `.mjs` | 20 |
 | .example | `.example` | 20 |
-| Batch Script | `.bat` | 10 |
 | TOML | `.toml` | 9 |
+| Batch Script | `.bat` | 9 |
 | Plain Text | `.txt` | 8 |
-| VBScript | `.vbs` | 7 |
 | YAML | `.yml` | 6 |
+| VBScript | `.vbs` | 6 |
 | .ini | `.ini` | 4 |
 | TypeScript | `.ts` | 3 |
 | PowerShell | `.ps1` | 3 |
@@ -39,7 +39,7 @@
 | C# | `.cs` | 1 |
 | SQL | `.sql` | 1 |
 | .lock | `.lock` | 1 |
-| **合计** | - | **2291** |
+| **合计** | - | **2313** |
 
 ## 目录结构树
 
@@ -478,19 +478,15 @@ VCPChat/
 │   └── game.js
 ├── Groupmodules/
 │   ├── modes/
-│   │   ├── baseChatMode.js
 │   │   ├── gamePrompts.js
-│   │   ├── inviteOnlyMode.js
-│   │   ├── jevDecisionMode.js
-│   │   ├── natureRandomMode.js
-│   │   └── sequentialMode.js
+│   │   └── jevDecisionMode.js
 │   ├── gameSessionOrchestrator.js
 │   ├── groupchat.js
 │   ├── groupChatUrl.js
 │   ├── groupContextWindow.js
 │   ├── groupHostedHistory.js
 │   ├── grouprenderer.js
-│   ├── jevGroupSessionOrchestrator.js
+│   ├── groupRequest.js
 │   ├── streamWatchdog.js
 │   └── topicTitleManager.js
 ├── launchers/
@@ -556,14 +552,13 @@ VCPChat/
 │   │   ├── chatContext.js
 │   │   ├── chatContextPipeline.js
 │   │   ├── chatDomRenderer.js
-│   │   ├── chatEventContract.js
 │   │   ├── chatHistoryMutationAuthority.js
-│   │   ├── chatHistoryPersistence.js
 │   │   ├── chatOperation.js
 │   │   ├── chatPluginManifest.js
 │   │   ├── chatPresentationSkin.js
 │   │   ├── chatPresentationState.js
 │   │   ├── chatRepository.js
+│   │   ├── chatRequestBody.js
 │   │   ├── chatSurface.js
 │   │   ├── chatSurfaceSlots.js
 │   │   ├── chatThemePlugin.js
@@ -576,25 +571,18 @@ VCPChat/
 │   │   ├── contextCompactionService.js
 │   │   ├── contextCompactionState.js
 │   │   ├── contextCompactionStream.js
+│   │   ├── coreReplyRequest.js
 │   │   ├── historyJsonEquality.js
 │   │   ├── hostedNativeFc.js
 │   │   ├── hostedToolFields.js
 │   │   ├── hostedToolHistory.js
 │   │   ├── mainChatStateAuthority.js
-│   │   ├── memoryChatRepository.js
-│   │   ├── nativeToolCallStream.js
+│   │   ├── outgoingUserMessage.js
 │   │   ├── sideChatSessionService.js
 │   │   ├── singleChatRequestOrchestrator.js
 │   │   ├── sleepStreamIdle.js
-│   │   ├── sleepStreamRequests.js
-│   │   ├── streamConsumerRegistry.js
-│   │   ├── streamCoordinator.js
-│   │   ├── streamSession.js
-│   │   ├── streamTerminalPayload.js
 │   │   ├── streamTransientHistory.js
-│   │   ├── surfaceConversation.js
-│   │   ├── topicAdmissionSingleChat.js
-│   │   └── vcpStreamBridge.js
+│   │   └── surfaceConversation.js
 │   ├── deskpet/
 │   │   ├── wake/
 │   │   │   ├── assets.json
@@ -686,10 +674,12 @@ VCPChat/
 │   │   ├── domainActivator.js
 │   │   ├── emoticonHandlers.js
 │   │   ├── fileDialogHandlers.js
+│   │   ├── flowlockHandlers.js
 │   │   ├── forumHandlers.js
 │   │   ├── gameHandlers.js
 │   │   ├── gitHandlers.js
 │   │   ├── groupChatHandlers.js
+│   │   ├── humanToolboxHandlers.js
 │   │   ├── ipcContracts.js
 │   │   ├── libreHardwareMonitorBridge.js
 │   │   ├── localSttHandlers.js
@@ -778,6 +768,7 @@ VCPChat/
 │   │   │   ├── branch-rail.js
 │   │   │   ├── branch-tree.js
 │   │   │   ├── composer-state.js
+│   │   │   ├── core-session.js
 │   │   │   ├── draft-cache.js
 │   │   │   ├── draft-store.js
 │   │   │   ├── message-actions.js
@@ -793,9 +784,16 @@ VCPChat/
 │   │   ├── animation.js
 │   │   ├── animationMountController.js
 │   │   ├── appFeatures.js
+│   │   ├── attachmentIngestPipeline.js
+│   │   ├── attachmentModelAdapter.js
 │   │   ├── attachmentSortable.js
+│   │   ├── attachmentTransferCoordinator.js
+│   │   ├── auxChatSession.js
 │   │   ├── chartEmbedHost.js
 │   │   ├── chat-header-style.js
+│   │   ├── chatCoreClient.js
+│   │   ├── chatCoreFinishEffects.js
+│   │   ├── chatCoreStatus.js
 │   │   ├── colorUtils.js
 │   │   ├── composerCommands.js
 │   │   ├── composerContextPressure.js
@@ -805,7 +803,6 @@ VCPChat/
 │   │   ├── contextPressureReport.js
 │   │   ├── dailyNoteCard.js
 │   │   ├── desktopPushConsumer.js
-│   │   ├── desktopTaskNotificationNotifier.js
 │   │   ├── divIslandTagLiteral.js
 │   │   ├── documentAnimationIslands.js
 │   │   ├── documentContentSurface.js
@@ -815,6 +812,7 @@ VCPChat/
 │   │   ├── enhancedColorUtils.js
 │   │   ├── fcDraft.js
 │   │   ├── floatingSelectionButton.js
+│   │   ├── floorProjection.js
 │   │   ├── forwardMessageOwner.js
 │   │   ├── hljsMarkdownLanguage.js
 │   │   ├── hostedToolCallRendering.js
@@ -831,25 +829,24 @@ VCPChat/
 │   │   ├── mainChatComposition.js
 │   │   ├── mainChatDomBindings.js
 │   │   ├── mainChatDraftOwner.js
-│   │   ├── mainChatEventBridge.js
 │   │   ├── mainChatFlowlockOwner.js
+│   │   ├── mainChatPreview.js
 │   │   ├── mainChatSendOwner.js
 │   │   ├── mainChatSettingsOwner.js
 │   │   ├── mainChatSettingsPresentationOwner.js
-│   │   ├── mainChatStreamConsumer.js
-│   │   ├── mainChatSurfaceAdapter.js
 │   │   ├── mainChatThemeOwner.js
 │   │   ├── markdownCodeDomainScanner.js
 │   │   ├── markdownPolicy.js
 │   │   ├── mathRenderer.js
 │   │   ├── mediaLifecycle.js
+│   │   ├── mentionAutocomplete.js
 │   │   ├── messageContextMenu.js
+│   │   ├── messageEditAttachmentBar.js
 │   │   ├── messagePreviewText.js
 │   │   ├── messageSummaryViewer.js
 │   │   ├── messenger-presentation.js
 │   │   ├── middleClickHandler.js
 │   │   ├── model-picker-popup.js
-│   │   ├── nonStreamingEventConsumer.js
 │   │   ├── offscreenDomWindow.js
 │   │   ├── ownedPreloadSubscription.js
 │   │   ├── peleRepair.js
@@ -864,7 +861,6 @@ VCPChat/
 │   │   ├── renderWorker.js
 │   │   ├── renderWorkerClient.js
 │   │   ├── renderWorkerRuntime.js
-│   │   ├── returnedMessages.js
 │   │   ├── sideChatSurfaceOwner.js
 │   │   ├── sideChatWiring.js
 │   │   ├── sidePaneCommands.js
@@ -891,15 +887,13 @@ VCPChat/
 │   │   ├── toolRequestMarkers.js
 │   │   ├── toolRequestScanner.js
 │   │   ├── toolResultRegions.js
-│   │   ├── toolReturnBoundary.js
 │   │   ├── topicAdmissionQueueView.js
 │   │   ├── topicSelectionReadiness.js
 │   │   ├── ttsSurfaceOwner.js
-│   │   ├── unsavedReplyRecovery.js
+│   │   ├── unconfirmedSubmits.js
 │   │   ├── vcpDocumentScanner.js
 │   │   ├── vcpParseContext.js
-│   │   ├── visibilityOptimizer.js
-│   │   └── windowStreamRuntime.js
+│   │   └── visibilityOptimizer.js
 │   ├── scholar/
 │   │   ├── agent.js
 │   │   ├── index.html
@@ -949,8 +943,10 @@ VCPChat/
 │   │   │   ├── index.js
 │   │   │   └── lifecycle.js
 │   │   ├── agentPortraitImages.js
+│   │   ├── agentTopicTitle.js
 │   │   ├── attachmentDialogState.js
 │   │   ├── attachmentEditSessionManager.js
+│   │   ├── attachmentFrames.js
 │   │   ├── attachmentReferenceIndex.js
 │   │   ├── audioEngineEndpoint.js
 │   │   ├── audioEngineLauncher.js
@@ -958,22 +954,30 @@ VCPChat/
 │   │   ├── chartDataSourceService.js
 │   │   ├── chartEmbedProtocol.js
 │   │   ├── chartService.js
-│   │   ├── chatStreamLane.js
+│   │   ├── chatCoreEffects.js
+│   │   ├── chatCoreGroup.js
+│   │   ├── chatCoreHost.js
+│   │   ├── chatCoreMaterials.js
+│   │   ├── chatCoreRuntime.js
+│   │   ├── chatReplyFinish.js
 │   │   ├── composerDraftStore.js
 │   │   ├── conversationContext.js
 │   │   ├── conversationOverrides.js
+│   │   ├── coreHistoryWriter.js
 │   │   ├── deepWikiService.js
 │   │   ├── desktopTaskNotification.js
 │   │   ├── dotGitPath.js
 │   │   ├── embeddedAppSessionManager.js
+│   │   ├── flowlockClaims.js
+│   │   ├── flowlockService.js
 │   │   ├── gameService.js
 │   │   ├── gitService.js
 │   │   ├── gitWatcher.js
 │   │   ├── globalJevService.js
 │   │   ├── groupchatCast.js
 │   │   ├── historyMutationQueue.js
-│   │   ├── historyWatcherLeaseManager.js
 │   │   ├── jevClient.js
+│   │   ├── legacyQueueImport.js
 │   │   ├── musicGrooveBus.js
 │   │   ├── networkNotesCacheStore.js
 │   │   ├── newsFeed.js
@@ -983,6 +987,7 @@ VCPChat/
 │   │   ├── pluginAgentOperationService.js
 │   │   ├── portraitOptimizer.js
 │   │   ├── preloadPaths.js
+│   │   ├── replyEffectsLedger.js
 │   │   ├── scriptoriumAgentControlService.js
 │   │   ├── scriptoriumFontCacheService.js
 │   │   ├── scriptoriumImportService.js
@@ -990,27 +995,26 @@ VCPChat/
 │   │   ├── senderTaskRegistry.js
 │   │   ├── sourceService.js
 │   │   ├── themePreviewVariables.js
-│   │   ├── toolLoopHandoff.js
-│   │   ├── topicAdmissionGroup.js
 │   │   ├── topicArchiveHost.js
 │   │   ├── topicArchiveLocation.js
 │   │   ├── topicArchiveTransaction.js
+│   │   ├── topicAutoTitle.js
 │   │   ├── topicCategories.js
 │   │   ├── topicClassificationBatch.js
 │   │   ├── topicClassificationProjection.js
 │   │   ├── topicConversationResolver.js
-│   │   ├── topicGenerationLease.js
 │   │   ├── topicHistoryCache.js
 │   │   ├── topicLibraryQuery.js
 │   │   ├── topicMarkerMigration.js
 │   │   ├── topicMarkerStore.js
-│   │   ├── topicMessageAdmission.js
-│   │   ├── topicMessageAdmissionHost.js
 │   │   ├── topicMessageAdmissionStore.js
 │   │   ├── topicOutline.js
 │   │   ├── topicOutlineBatch.js
 │   │   ├── topicRiverQuote.js
 │   │   ├── topicSponsorDelivery.js
+│   │   ├── topicSubmission.js
+│   │   ├── turnBookmarks.js
+│   │   ├── vcpComplete.js
 │   │   ├── virtualTopics.js
 │   │   ├── windowAppIds.js
 │   │   ├── windowPinService.js
@@ -1230,6 +1234,7 @@ VCPChat/
 │   │   ├── text-escape.js
 │   │   ├── theme-runtime.js
 │   │   ├── tool-record-viewer-modal.js
+│   │   ├── turn-bookmarks.js
 │   │   ├── typed-field-owners.js
 │   │   ├── ui-surface-policy.js
 │   │   ├── vcp-main-ui-runtime.js
@@ -1377,7 +1382,7 @@ VCPChat/
 │   ├── tavernRulesEngine.js
 │   ├── text-viewer.html
 │   ├── text-viewer.js
-│   ├── toolRecordCache.js
+│   ├── toolRecordReader.js
 │   ├── topicListManager.js
 │   ├── topicMarkerModal.js
 │   ├── topicSummarizer.js
@@ -1626,6 +1631,7 @@ VCPChat/
 │   │   ├── forum.js
 │   │   ├── game.js
 │   │   ├── groupChat.js
+│   │   ├── humanToolbox.js
 │   │   ├── localStt.js
 │   │   ├── loom.js
 │   │   ├── memo.js
@@ -1809,6 +1815,53 @@ VCPChat/
 │   └── README - 副本.md
 ├── rust_chat_data_service/
 │   ├── src/
+│   │   ├── core/
+│   │   │   ├── context/
+│   │   │   │   ├── group/
+│   │   │   │   │   ├── cases.json
+│   │   │   │   │   └── tests.rs
+│   │   │   │   ├── body.rs
+│   │   │   │   ├── content.rs
+│   │   │   │   ├── estimate.cases.json
+│   │   │   │   ├── estimate.rs
+│   │   │   │   ├── group.rs
+│   │   │   │   ├── inputs.rs
+│   │   │   │   ├── jsx.rs
+│   │   │   │   ├── mod.rs
+│   │   │   │   ├── regex_rules.cases.json
+│   │   │   │   ├── regex_rules.rs
+│   │   │   │   ├── rules.rs
+│   │   │   │   ├── select.rs
+│   │   │   │   ├── system.rs
+│   │   │   │   ├── tests.rs
+│   │   │   │   ├── turns.rs
+│   │   │   │   └── wire.rs
+│   │   │   ├── group/
+│   │   │   │   ├── config.rs
+│   │   │   │   ├── mod.rs
+│   │   │   │   └── schedule.rs
+│   │   │   ├── reply/
+│   │   │   │   ├── fc.rs
+│   │   │   │   ├── js.rs
+│   │   │   │   ├── meter.rs
+│   │   │   │   ├── mod.rs
+│   │   │   │   ├── regions.rs
+│   │   │   │   ├── relay.rs
+│   │   │   │   ├── segments.rs
+│   │   │   │   ├── sse.rs
+│   │   │   │   ├── tests.rs
+│   │   │   │   └── usage.rs
+│   │   │   ├── topic/
+│   │   │   │   ├── assembly.rs
+│   │   │   │   └── attachment_text.rs
+│   │   │   ├── attachments.rs
+│   │   │   ├── history.rs
+│   │   │   ├── mod.rs
+│   │   │   ├── store.rs
+│   │   │   ├── tests.rs
+│   │   │   ├── topic.rs
+│   │   │   ├── upstream.rs
+│   │   │   └── view.rs
 │   │   ├── config.rs
 │   │   ├── domain.rs
 │   │   ├── error.rs
@@ -2139,10 +2192,6 @@ VCPChat/
 │   └── style.css
 ├── VCPDistributedServer/
 │   ├── Plugin/
-│   │   ├── AgentSoulSideCard/
-│   │   │   ├── plugin.css
-│   │   │   ├── plugin.js
-│   │   │   └── README.md
 │   │   ├── BladeGame/
 │   │   │   ├── blade-electron.css
 │   │   │   ├── blade-electron.html
@@ -2388,6 +2437,10 @@ VCPChat/
 │   │   │   ├── plugin-manifest.json
 │   │   │   ├── README.md
 │   │   │   └── tavern-srpg-service.js
+│   │   ├── TimeGrainSideCard/
+│   │   │   ├── plugin.css
+│   │   │   ├── plugin.js
+│   │   │   └── README.md
 │   │   ├── TopicMemo/
 │   │   │   ├── plugin-manifest.json
 │   │   │   └── TopicMemo.js
@@ -2523,7 +2576,6 @@ VCPChat/
 │   └── VCPDistributedServer.js
 ├── VCPHumanToolBox/
 │   ├── ComfyUImodules/
-│   │   ├── comfyui-ipc.js
 │   │   ├── comfyui.css
 │   │   ├── ComfyUI_StateManager.js
 │   │   ├── ComfyUI_UIManager.js
@@ -2536,40 +2588,14 @@ VCPChat/
 │   │   │   ├── canvas-editor.js
 │   │   │   ├── canvas-handler.js
 │   │   │   └── dynamic-image-handler.js
-│   │   ├── config.js
-│   │   └── tool-manager.js
-│   ├── WorkflowEditormodules/
-│   │   ├── ai/
-│   │   │   ├── AiClientFactory.js
-│   │   │   └── HttpAiClient.js
-│   │   ├── jsplumb.min.js
-│   │   ├── workflow-editor.css
-│   │   ├── WorkflowEditor_ApiConfigDialog.css
-│   │   ├── WorkflowEditor_ApiConfigDialog.js
-│   │   ├── WorkflowEditor_Architecture_Simplified.md
-│   │   ├── WorkflowEditor_CanvasManager_JSPlumb.js
-│   │   ├── WorkflowEditor_Config.js
-│   │   ├── WorkflowEditor_ConnectionManager.js
-│   │   ├── WorkflowEditor_ConnectionManager_Simplified.js
-│   │   ├── WorkflowEditor_ExecutionEngine.js
-│   │   ├── WorkflowEditor_NodeManager.js
-│   │   ├── WorkflowEditor_NodeManager_URLExtractor.js
-│   │   ├── WorkflowEditor_NodeManager_URLExtractor_Integration.js
-│   │   ├── WorkflowEditor_NodeManager_URLRenderer_Patch.js
-│   │   ├── WorkflowEditor_PluginDialog.js
-│   │   ├── WorkflowEditor_PluginManager.js
-│   │   ├── WorkflowEditor_StateManager.js
-│   │   ├── WorkflowEditor_UIManager.js
-│   │   ├── WorkflowEditorLoader.js
-│   │   └── WorkflowEditorLoader_Simplified.js
+│   │   ├── preferences-store.js
+│   │   ├── result-surface.js
+│   │   ├── schema-form-builder.js
+│   │   ├── workflow-lens.js
+│   │   └── workflow-panel.js
 │   ├── index.html
-│   ├── main.js
-│   ├── package.json
-│   ├── preload.js
 │   ├── README.md
 │   ├── renderer.js
-│   ├── run_silent.vbs
-│   ├── start.bat
 │   └── style.css
 ├── Voicechatmodules/
 │   ├── recognizer.html

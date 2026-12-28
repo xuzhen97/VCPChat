@@ -320,6 +320,35 @@ function createPromptInjector() {
         return { ...modelConfig, model: overrideModel };
     }
 
+    /**
+     * 聊天核心自己组装请求：把节点提示词与模型覆盖作为 submit 的 options 交给核心。
+     * 与旧 chat:request-messages / chat:request-model-config 钩子保持同一份判定。
+     */
+    function buildRequestOptions(context) {
+        if (!context?.topicId || !context?.agentId) return null;
+        const entry = byTopicId.get(context.topicId);
+        if (!entry || entry.node.agentId !== context.agentId) return null;
+        if (entry.node.nodeType === 'external') return null;
+        const resolvedPacks = resolveNodePacks(packMap, entry.node);
+        const resolvedFramework = resolveNodeFramework({
+            node: entry.node,
+            masterPack: resolvedPacks?.master || null,
+            userBlocks: userFrameworkBlocks,
+            workBlocks: workFrameworkBlocks.get(entry.work?.id) || [],
+        });
+        const { text } = buildNodeSystemPrompt({
+            ...entry,
+            resolvedPacks,
+            resolvedFramework,
+            includeTalkReminder: Boolean(context?.includeTalkReminder),
+        });
+        const options = {};
+        if (text) options.systemPromptAppend = text;
+        const overrideModel = typeof entry.node.model === 'string' ? entry.node.model.trim() : '';
+        if (overrideModel) options.model = overrideModel;
+        return Object.keys(options).length ? options : null;
+    }
+
     function clear() {
         byTopicId.clear();
         packMap.clear();
@@ -331,6 +360,7 @@ function createPromptInjector() {
         indexWork,
         handleRequestMessages,
         handleRequestModelConfig,
+        buildRequestOptions,
         clear,
         size: () => byTopicId.size,
     };

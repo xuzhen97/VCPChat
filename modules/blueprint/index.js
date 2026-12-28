@@ -124,6 +124,7 @@ const EMBED_READY = 'blueprint:embed-ready';
 const EMBED_SWITCH_TOPIC = 'blueprint:embed-switch-topic';
 const EMBED_STREAM_EVENT = 'blueprint:embed-stream-event';
 const EMBED_INSERT_TEXT = 'blueprint:embed-insert-text';
+const NODE_REQUEST_OPTIONS = 'blueprint:node-request-options';
 const EVENT_CHANNEL = 'blueprint:event';
 
 const WINDOW_FILE = path.join(__dirname, 'renderer', 'window.html');
@@ -247,6 +248,7 @@ function register(host) {
     let embedChatVisible = false;
     let pendingEmbedScope = null;
     let unregisterEmbedAdmissionSender = null; // { agentId, topicId }
+    let unregisterCoreChatWindow = null;
     let activeWorkRef = null; // { workspacePath, workId }
     const MODELS_CACHE_TTL_MS = 60 * 1000;
     let modelsCache = { url: '', models: [], fetchedAt: 0 };
@@ -267,9 +269,56 @@ function register(host) {
             isMainFrameOf,
         })
         : null;
-    const getTopicAdmission = () => (typeof host.topicAdmission === 'function'
-        ? host.topicAdmission()
-        : mainBridge?.topicAdmission || null);
+    const getChatCore = () => (typeof host.chatCore === 'function' ? host.chatCore() : host.chatCore) || null;
+    const coreTopicOf = scope => ({
+        ownerType: scope?.itemType === 'group' ? 'group' : 'agent',
+        ownerId: scope?.itemId,
+        topicId: scope?.topicId,
+    });
+    // 聊天核心取代了旧的 TopicMessageAdmission 服务：把蓝图用到的 submit / resume / cancelPending
+    // 映射到核心命令，并把节点提示词与模型覆盖并入 submit 的 options。
+    const coreAdmission = {
+        async submit(request = {}) {
+            const core = getChatCore();
+            if (!core?.command) throw new Error('聊天核心未启动');
+            const { scope, message, triggerPolicy = 'none', invitePrompt = '', options = null } = request;
+            const callerOptions = options && typeof options === 'object' ? options : {};
+            const injected = message?.role === 'user' && scope?.itemType !== 'group'
+                ? promptInjector.buildRequestOptions({ agentId: scope?.itemId, topicId: scope?.topicId })
+                : null;
+            const mergedOptions = { ...(injected || {}), ...callerOptions };
+            const receipt = await core.command('submit', {
+                topic: coreTopicOf(scope),
+                message,
+                trigger: triggerPolicy === 'reply' ? 'reply' : 'none',
+                ...(invitePrompt ? { prompt: String(invitePrompt) } : {}),
+                ...(Object.keys(mergedOptions).length ? { options: mergedOptions } : {}),
+            });
+            if (!receipt?.success) return receipt;
+            return {
+                success: true,
+                queued: receipt.queued !== false,
+                entryId: receipt.id ?? receipt.entryId ?? null,
+                replayed: receipt.replayed === true,
+            };
+        },
+        async resume(scope) {
+            const core = getChatCore();
+            if (!core?.command) throw new Error('聊天核心未启动');
+            return core.command('resume', { topic: coreTopicOf(scope) });
+        },
+        async cancelPending(scope) {
+            const core = getChatCore();
+            if (!core?.command) throw new Error('聊天核心未启动');
+            return core.command('stop', { topic: coreTopicOf(scope) });
+        },
+    };
+    const getTopicAdmission = () => {
+        if (getChatCore()?.command) return coreAdmission;
+        return typeof host.topicAdmission === 'function'
+            ? host.topicAdmission()
+            : (host.topicAdmission || mainBridge?.topicAdmission || null);
+    };
     const getAgentConfigManager = () => (typeof host.agentOps === 'function' ? host.agentOps()?.agentConfigManager : null) || null;
     const getHistoryQueue = () => (typeof host.historyQueue === 'function' ? host.historyQueue() : null);
     const createTopic = typeof host.createTopic === 'function'
@@ -300,9 +349,57 @@ function register(host) {
             blueprintWindow.webContents.send(EVENT_CHANNEL, payload);
         }
     };
-    // S3.3 单路 Flowlock：经主窗口桥接触发 VCPChat 既有的 recoverPendingRequests / stop；
-    // 宿主自带 topicAdmission 时没有桥接，只保留落盘的 flowlockRequest，等待 VCPChat 自行恢复。
+    // S3.3 单路 Flowlock：优先调用主进程的 flowlockService（start / stop / status），
+    // 旧宿主没有该服务时再退回主窗口桥接。
+    const getFlowlockService = () => (typeof host.flowlock === 'function' ? host.flowlock() : host.flowlock) || null;
     const triggerMainFlowlock = (action, payload) => {
+        const flowlock = getFlowlockService();
+        if (flowlock) {
+            try {
+                if (action === 'flowlock-start') {
+                    const agentId = payload.agentId;
+                    const topicId = payload.topicId;
+                    if (!agentId || !topicId) return Promise.resolve({ started: false, locked: false, topicId: null });
+                    if (flowlock.isTopicLocked?.(agentId, topicId)) {
+                        return Promise.resolve({ started: true, alreadyActive: true, locked: true, topicId });
+                    }
+                    const prompt = typeof payload.prompt === 'string' && payload.prompt.trim() ? payload.prompt.trim() : null;
+                    return Promise.resolve(flowlock.start(agentId, topicId, {
+                        startImmediately: Boolean(payload.startImmediately),
+                        delaySeconds: Number(payload.heartbeatSeconds) || 10,
+                        prompt,
+                        idleOnly: Boolean(payload.idleOnly),
+                    })).then(result => ({
+                        started: Boolean(result?.success),
+                        message: result?.message || '',
+                        locked: Boolean(flowlock.isAgentLocked?.(agentId)),
+                        topicId: flowlock.getSession?.(agentId)?.topicId || null,
+                    })).catch(error => {
+                        console.warn('[Blueprint] Flowlock start 失败:', error?.message || error);
+                        return null;
+                    });
+                }
+                if (action === 'flowlock-stop') {
+                    const agentId = payload.agentId;
+                    const topicId = payload.topicId || '';
+                    const session = agentId ? flowlock.getSession?.(agentId) : null;
+                    const lockedTopicId = session?.status === 'active' ? session.topicId : null;
+                    if (agentId && lockedTopicId && (!topicId || lockedTopicId === topicId)) {
+                        return Promise.resolve(flowlock.stop(agentId)).then(() => ({ stopped: true, agentId }))
+                            .catch(error => {
+                                console.warn('[Blueprint] Flowlock stop 失败:', error?.message || error);
+                                return null;
+                            });
+                    }
+                    return Promise.resolve({ stopped: false, agentId: agentId || '', lockedTopicId });
+                }
+                if (action === 'flowlock-recover') return Promise.resolve(flowlock.recoverPendingRequests());
+                if (action === 'flowlock-status') return Promise.resolve(flowlock.getSession(payload.agentId));
+            } catch (error) {
+                console.warn(`[Blueprint] Flowlock ${action} 失败:`, error?.message || error);
+                return Promise.resolve(null);
+            }
+        }
         if (!mainBridge) {
             console.warn(`[Blueprint] 主窗口桥接不可用，已跳过 Flowlock ${action}（仅保留 flowlockRequest）`);
             return Promise.resolve(null);
@@ -343,9 +440,11 @@ function register(host) {
             idleOnly: opts.idleOnly !== false,
         }),
         onStopFlowlock: (agentId, topicId) => triggerMainFlowlock('flowlock-stop', { agentId, topicId }),
-        getFlowlockStatus: (agentId) => (mainBridge
-            ? mainBridge.call('flowlock-status', { agentId }).catch(() => null)
-            : Promise.resolve(null)),
+        getFlowlockStatus: (agentId) => {
+            const flowlock = getFlowlockService();
+            if (flowlock) return Promise.resolve(flowlock.getSession(agentId));
+            return mainBridge ? mainBridge.call('flowlock-status', { agentId }).catch(() => null) : Promise.resolve(null);
+        },
         readSettings: host.readSettings,
         getBackgroundTransport,
         listAgents: async () => {
@@ -379,12 +478,6 @@ function register(host) {
         getActiveWorkRef: () => (activeWorkRef ? { ...activeWorkRef } : null),
     };
     globalThis[BLUEPRINT_CONTROLLER_BRIDGE_SYMBOL] = controllerBridge;
-    const offPromptHook = host.hooks?.on?.('chat:request-messages', (messages, context) => (
-        promptInjector.handleRequestMessages(messages, context)
-    ));
-    const offModelConfigHook = host.hooks?.on?.('chat:request-model-config', (modelConfig, context) => (
-        promptInjector.handleRequestModelConfig(modelConfig, context)
-    ));
     const deferredEmbedRefreshTopics = new Set();
     const forwardEmbedStream = (payload) => {
         if (!embedChatReady || !embedChatView || embedChatView.webContents.isDestroyed() || !pendingEmbedScope) return;
@@ -540,6 +633,10 @@ function register(host) {
             try { unregisterEmbedAdmissionSender(); } catch { /* ignore */ }
             unregisterEmbedAdmissionSender = null;
         }
+        if (typeof unregisterCoreChatWindow === 'function') {
+            try { unregisterCoreChatWindow(); } catch { /* ignore */ }
+            unregisterCoreChatWindow = null;
+        }
         if (!view) return;
         try {
             if (blueprintWindow && !blueprintWindow.isDestroyed()) {
@@ -568,6 +665,10 @@ function register(host) {
         embedChatReady = false;
         unregisterEmbedAdmissionSender = typeof host.registerAdmissionSender === 'function'
             ? host.registerAdmissionSender(view.webContents)
+            : null;
+        const core = getChatCore();
+        unregisterCoreChatWindow = typeof core?.registerChatWindow === 'function'
+            ? core.registerChatWindow(view)
             : null;
         blueprintWindow.contentView.addChildView(view);
         view.setVisible?.(false);
@@ -1425,6 +1526,18 @@ function register(host) {
         if (!agentId) {
             return { success: false, message: '缺少 agentId。' };
         }
+        const flowlock = getFlowlockService();
+        if (flowlock) {
+            const session = flowlock.getSession?.(agentId) || null;
+            return {
+                success: true,
+                data: {
+                    agentId,
+                    locked: session?.status === 'active',
+                    topicId: session?.status === 'active' ? session.topicId : null,
+                },
+            };
+        }
         if (!mainBridge) {
             return { success: true, data: { agentId, locked: false, topicId: null, unavailable: true } };
         }
@@ -1434,6 +1547,19 @@ function register(host) {
         });
         return { success: true, data: data || { agentId, locked: false, topicId: null, unavailable: true } };
     }));
+
+    // 主窗口或嵌入视图发送节点话题消息时，按话题取节点提示词与模型覆盖，交给聊天核心的 submit options。
+    handleChannel(NODE_REQUEST_OPTIONS, async (event, payload = {}) => {
+        const mainWin = host.mainWindow;
+        if (!isMainFrameOf(mainWin, event) && !isBlueprintSender(blueprintWindow, event)) {
+            return { success: false, code: 'FORBIDDEN' };
+        }
+        const agentId = typeof payload.agentId === 'string' ? payload.agentId.trim() : '';
+        const topicId = typeof payload.topicId === 'string' ? payload.topicId.trim() : '';
+        if (!agentId || !topicId) return { success: true, options: null };
+        const options = promptInjector.buildRequestOptions({ agentId, topicId });
+        return { success: true, options: options || null };
+    });
 
     handleChannel(ARTIFACT_PUBLISH, guardBlueprint(async (payload = {}) => {
         const workspacePath = payload.workspacePath || activeWorkRef?.workspacePath;
@@ -2211,8 +2337,6 @@ function register(host) {
 
     return {
         dispose() {
-            if (typeof offPromptHook === 'function') offPromptHook();
-            if (typeof offModelConfigHook === 'function') offModelConfigHook();
             if (typeof offStartHook === 'function') offStartHook();
             if (typeof offStreamHook === 'function') offStreamHook();
             if (typeof offFullResponseHook === 'function') offFullResponseHook();

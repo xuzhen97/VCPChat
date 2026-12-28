@@ -17,12 +17,14 @@ export function createSideChatMessageActions({
     root,
     textarea,
     getHistory,
-    saveHistory,
+    mutateHistory,
     removeMessage,
     isBusy,
     onDeletingChange,
     onComposerFilled,
     editMessage,
+    addAttachmentsToMessage = null,
+    pasteClipboardToMessage = null,
     inspectContextVisibility,
     setContextItemsVisibility,
     regenerate,
@@ -220,6 +222,29 @@ export function createSideChatMessageActions({
         const isEditingInSideChat = messageItem.classList.contains('side-chat-editing')
             || messageItem.classList.contains('message-item-editing')
             || messageItem.dataset?.vcpAttachmentSorting === 'true';
+
+        if (isUser && message.id && !unfinished && !busy && !isEditingInSideChat && !message.contextCompaction) {
+            if (typeof addAttachmentsToMessage === 'function') {
+                add(
+                    'add-attachment',
+                    'fa-paperclip',
+                    '添加附件',
+                    (event) => addAttachmentsToMessage(message.id, event?.altKey || event?.shiftKey ? 'source' : 'default'),
+                    '',
+                    '向本条消息添加文件附件（按住 Alt 点击以源文件实时链路引用）'
+                );
+            }
+            if (typeof pasteClipboardToMessage === 'function') {
+                add(
+                    'paste-attachment',
+                    'fa-paste',
+                    '剪贴板粘贴',
+                    () => pasteClipboardToMessage(message.id),
+                    '',
+                    '将剪贴板中的截图或文本作为新附件追加至本条消息'
+                );
+            }
+        }
         if (message.id && !unfinished && !busy && !isEditingInSideChat
             && typeof inspectContextVisibility === 'function'
             && typeof setContextItemsVisibility === 'function') {
@@ -263,13 +288,46 @@ export function createSideChatMessageActions({
         }
 
         const openText = chatCapabilities?.electronAPI?.openTextInNewWindow;
-        if (typeof openText === 'function' && !unfinished) {
-            add('read-mode', 'fa-book-reader', '阅读模式', () => {
+        const openMessageInReader = chatCapabilities?.electronAPI?.openMessageInReader;
+        if ((typeof openText === 'function' || typeof openMessageInReader === 'function') && !unfinished) {
+            add('read-mode', 'fa-book-reader', '阅读模式', async () => {
                 const segments = message.role === 'assistant' && Array.isArray(message.assistantSegments)
                     ? message.assistantSegments : undefined;
                 const text = segments ? rawText(message) : rawText(message) || renderedText();
                 const theme = doc.body?.classList.contains('light-theme') ? 'light' : 'dark';
-                return openText(text, `阅读: ${String(message.id || '辅助对话').slice(0, 10)}...`, theme, segments);
+                const childItemId = descriptor?.child?.itemId;
+                const childTopicId = descriptor?.child?.topicId;
+
+                if (childItemId && childTopicId && typeof openMessageInReader === 'function') {
+                    try {
+                        const role = ['user', 'assistant', 'system'].includes(message?.role) ? message.role : 'assistant';
+                        const res = await openMessageInReader({
+                            itemId: childItemId,
+                            itemType: 'agent',
+                            topicId: childTopicId,
+                            messageId: message.id,
+                            theme,
+                            fallback: {
+                                text: String(text || ''),
+                                role,
+                                ...(segments ? { assistantSegments: segments } : {}),
+                                ...(Array.isArray(message.attachments) ? { attachments: message.attachments } : {}),
+                                ...(typeof message.name === 'string' && message.name.trim() ? { speakerName: message.name.trim() } : {}),
+                            },
+                        });
+                        if (res?.ok) return;
+                        if (!['FORBIDDEN', 'PAYLOAD_TOO_LARGE', 'INVALID_FALLBACK'].includes(res?.code)) {
+                            toast(`无法打开阅读模式: ${res?.error || res?.code || '未知错误'}`, 'error');
+                            return;
+                        }
+                    } catch (err) {
+                        console.warn('[SideChat] openMessageInReader failed, falling back:', err);
+                    }
+                }
+
+                if (typeof openText === 'function') {
+                    return openText(text, `阅读: ${String(message.id || '辅助对话').slice(0, 10)}...`, theme, segments);
+                }
             }, 'info-item');
         }
 
@@ -303,7 +361,7 @@ export function createSideChatMessageActions({
             add('trajectory', 'fa-route', '查看调用轨迹', () => commands.execute('sidepane.open-trajectory', { requestId: message.id, conversation }));
         }
 
-        if (message.id && typeof removeMessage === 'function' && typeof saveHistory === 'function' && !unfinished && !busy) {
+        if (message.id && typeof removeMessage === 'function' && typeof mutateHistory === 'function' && !unfinished && !busy) {
             add('delete', 'fa-trash-alt', '删除消息', async () => {
                 const preview = (rawText(message) || renderedText() || '[消息内容无法预览]');
                 const confirmed = typeof uiHelper?.showConfirmDialog === 'function'
@@ -315,7 +373,8 @@ export function createSideChatMessageActions({
                 onDeletingChange?.(true);
                 try {
                     // Keep the visible message and live history until the child topic accepts the write.
-                    const saved = await saveHistory(history.filter(item => item?.id !== message.id));
+                    // 按标识在最新历史上删这一条，不交窗口手里的整份历史
+                    const saved = await mutateHistory(latest => latest.filter(item => item?.id !== message.id));
                     if (saved?.success === false || saved?.error) {
                         throw new Error(saved.error || '保存历史出错');
                     }
@@ -350,7 +409,7 @@ export function createSideChatMessageActions({
             el.addEventListener('click', (e) => {
                 e.stopPropagation();
                 closeMenu({ restoreFocus: true });
-                void item.run();
+                void item.run(e);
             });
             menu.appendChild(el);
         }

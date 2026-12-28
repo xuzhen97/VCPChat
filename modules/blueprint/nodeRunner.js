@@ -1310,6 +1310,7 @@ function createNodeRunner({
             requestId: crypto.randomUUID(),
             triggerPolicy: useModelOverrideDispatch ? 'none' : 'reply',
             invitePrompt,
+            ...(overrideModel ? { options: { model: overrideModel } } : {}),
         });
 
         if (node.flowlock?.enabled) {
@@ -1548,7 +1549,12 @@ function createNodeRunner({
                 modelConfigOverrides: { model: overrideModel, stream: false },
             });
             controller.signal.throwIfAborted();
-            const result = await orchestrator.sendPrepared(prepared, settings);
+            const result = typeof orchestrator.sendPrepared === 'function'
+                ? await orchestrator.sendPrepared(prepared, settings)
+                : await central.send(
+                    controller.signal, settings.vcpServerUrl, settings.vcpApiKey,
+                    prepared.messages, prepared.modelConfig, prepared.messageId, false, prepared.context,
+                );
             controller.signal.throwIfAborted();
             const response = result?.response ?? result;
             if (response?.error || !Array.isArray(response?.choices) || response.choices.length === 0) {

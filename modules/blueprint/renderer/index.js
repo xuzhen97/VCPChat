@@ -12,6 +12,20 @@ export function install(context = {}) {
     installBlueprintTagRenderer();
     const chatAPI = context.chatAPI || window.chatAPI || null;
     const { refs, itemListManager, chatManager, messageRenderer } = context;
+    // 节点话题的消息发送（主窗口或蓝图嵌入视图）统一从主进程取节点提示词与模型覆盖，
+    // 由 chatManager 并入聊天核心的 submit options。
+    if (typeof window !== 'undefined' && typeof chatAPI?.blueprintNodeRequestOptions === 'function') {
+        window.vcpCoreSubmitOptions = async ({ agentId, topicId } = {}) => {
+            if (!agentId || !topicId) return null;
+            try {
+                const result = await chatAPI.blueprintNodeRequestOptions({ agentId, topicId });
+                return result?.success ? (result.options || null) : null;
+            } catch (error) {
+                console.warn('[Blueprint] node request options failed:', error?.message || error);
+                return null;
+            }
+        };
+    }
     const isEmbed = typeof window !== 'undefined'
         && new URLSearchParams(window.location?.search || '').get('embed') === 'blueprint';
     if (isEmbed) {
@@ -63,6 +77,7 @@ export function install(context = {}) {
             let switchQueue = Promise.resolve();
             let desiredScopeKey = '';
             let isSwitchingTopic = false;
+            const useCoreNativeStream = typeof chatAPI?.chatCoreCommand === 'function';
             const mirroredIds = new Set();
             const nativeOwnedIds = new Set();
             const streamQueues = new Map();
@@ -164,7 +179,7 @@ export function install(context = {}) {
                     } finally {
                         if (desiredScopeKey === targetKey) {
                             isSwitchingTopic = false;
-                            if (activeStream?.messageId && typeof enqueueMirroredStreamRef === 'function') {
+                            if (!useCoreNativeStream && activeStream?.messageId && typeof enqueueMirroredStreamRef === 'function') {
                                 const ctx = {
                                     agentId,
                                     agentName: activeStream.agentName || undefined,
@@ -190,7 +205,7 @@ export function install(context = {}) {
                 });
                 return switchQueue;
             });
-            if (typeof chatAPI?.onBlueprintEmbedStreamEvent === 'function' && messageRenderer) {
+            if (!useCoreNativeStream && typeof chatAPI?.onBlueprintEmbedStreamEvent === 'function' && messageRenderer) {
                 /** terminal 未能收尾时（流中刷新竞态 / 初始化状态丢失），活跃流状态残留会把气泡
                  * 永久锁在流式态（syncHistoryFromFile 的活跃流保护反而固化它）。
                  * 延迟验证仍处流式/思考态则主动 discard；终稿落盘的刷新会恢复完整消息。 */

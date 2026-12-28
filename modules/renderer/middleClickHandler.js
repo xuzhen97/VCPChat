@@ -380,6 +380,13 @@ function startMiddleClickTimer(event, messageItem, message, quickAction) {
         return;
     }
 
+    // Snapshot conversation target at mousedown time so async timer/IPC cannot drift across topic switches
+    const initialSelectedItem = mainRendererReferences.currentSelectedItemRef?.get?.();
+    const contextSnapshot = {
+        selectedItem: initialSelectedItem ? { id: initialSelectedItem.id, type: initialSelectedItem.type } : null,
+        topicId: mainRendererReferences.currentTopicIdRef?.get?.() ?? null,
+    };
+
     const timerId = `middle_click_${message.id}_${Date.now()}`;
 
     // Add visual feedback - change cursor and add a subtle highlight
@@ -413,7 +420,7 @@ function startMiddleClickTimer(event, messageItem, message, quickAction) {
 
             if (holdTime <= 1000) { // Within 1 second
                 console.log(`[MiddleClick] Executing quick action after ${holdTime}ms: ${quickAction}`);
-                handleMiddleClickQuickAction(event, messageItem, message, quickAction);
+                handleMiddleClickQuickAction(event, messageItem, message, quickAction, contextSnapshot);
             } else {
                 console.log(`[MiddleClick] Cancelled - held for ${holdTime}ms (> 1s)`);
             }
@@ -457,11 +464,11 @@ function startMiddleClickTimer(event, messageItem, message, quickAction) {
  * @param {Object} message - The message object
  * @param {string} quickAction - The quick action to perform
  */
-async function handleMiddleClickQuickAction(event, messageItem, message, quickAction) {
+async function handleMiddleClickQuickAction(event, messageItem, message, quickAction, contextSnapshot = null) {
     const { electronAPI, uiHelper } = mainRendererReferences;
     const currentChatHistoryArray = mainRendererReferences.currentChatHistoryRef.get();
-    const currentSelectedItemVal = mainRendererReferences.currentSelectedItemRef.get();
-    const currentTopicIdVal = mainRendererReferences.currentTopicIdRef.get();
+    const currentSelectedItemVal = contextSnapshot?.selectedItem || mainRendererReferences.currentSelectedItemRef.get();
+    const currentTopicIdVal = contextSnapshot?.topicId ?? mainRendererReferences.currentTopicIdRef.get();
 
     // 在执行操作前再次检查气泡状态（使用与初始检查相同的逻辑）
     if (!canPerformMiddleClickAction(message, messageItem)) {
@@ -691,90 +698,63 @@ async function handleMiddleClickQuickAction(event, messageItem, message, quickAc
                 return;
             }
 
-            electronAPI.getOriginalMessageContent(
-                currentSelectedItemVal.id,
-                currentSelectedItemVal.type,
-                currentTopicIdVal,
-                message.id
-            ).then(result => {
-                if (result.success && result.content !== undefined) {
-                    const rawContent = result.content;
-                    const contentString = (typeof rawContent === 'string') ? rawContent : (rawContent?.text || '');
-
-                    const windowTitle = `阅读: ${message.id.substring(0, 10)}...`;
-                    const currentTheme = document.body.classList.contains('light-theme') ? 'light' : 'dark';
-
-                    if (electronAPI && typeof electronAPI.openTextInNewWindow === 'function') {
-                        return electronAPI.openTextInNewWindow(contentString, windowTitle, currentTheme, result.assistantSegments);
+            {
+                const currentTheme = document.body.classList.contains('light-theme') ? 'light' : 'dark';
+                if (electronAPI && typeof electronAPI.openMessageInReader === 'function') {
+                    try {
+                        const readerResult = await electronAPI.openMessageInReader({
+                            itemId: currentSelectedItemVal.id,
+                            itemType: currentSelectedItemVal.type,
+                            topicId: currentTopicIdVal,
+                            messageId: message.id,
+                            theme: currentTheme,
+                        });
+                        if (readerResult?.ok) return;
+                        if (readerResult?.code !== 'FORBIDDEN') {
+                            uiHelper.showToastNotification(`无法加载原始消息: ${readerResult?.error || '未知错误'}`, "error");
+                            return;
+                        }
+                        // FORBIDDEN (assistant/voicechat window): silently fall back
+                    } catch (err) {
+                        console.warn("[MiddleClick] openMessageInReader failed, falling back:", err);
                     }
-                } else {
-                    uiHelper.showToastNotification(`无法加载原始消息: ${result.error || '未知错误'}`, "error");
                 }
-            }).catch(error => {
-                console.error("调用 getOriginalMessageContent 时出错:", error);
-                uiHelper.showToastNotification("加载阅读模式时发生错误。", "error");
-            });
+
+                try {
+                    const result = await electronAPI.getOriginalMessageContent(
+                        currentSelectedItemVal.id,
+                        currentSelectedItemVal.type,
+                        currentTopicIdVal,
+                        message.id
+                    );
+                    if (result.success && result.content !== undefined) {
+                        const rawContent = result.content;
+                        const contentString = (typeof rawContent === 'string') ? rawContent : (rawContent?.text || '');
+
+                        const windowTitle = `阅读: ${message.id.substring(0, 10)}...`;
+
+                        if (electronAPI && typeof electronAPI.openTextInNewWindow === 'function') {
+                            await electronAPI.openTextInNewWindow(contentString, windowTitle, currentTheme, result.assistantSegments);
+                        }
+                    } else {
+                        uiHelper.showToastNotification(`无法加载原始消息: ${result.error || '未知错误'}`, "error");
+                    }
+                } catch (error) {
+                    console.error("调用 getOriginalMessageContent 时出错:", error);
+                    uiHelper.showToastNotification("加载阅读模式时发生错误。", "error");
+                }
+            }
             break;
 
         case 'regenerate':
             // 重新回复
             if (message.role === 'assistant') {
                 if (message.isGroupMessage) {
-                    // 群聊重新回复逻辑
-                    const currentSelectedItem = mainRendererReferences.currentSelectedItemRef.get();
-                    const currentTopicId = mainRendererReferences.currentTopicIdRef.get();
-
-                    if (currentSelectedItem.type === 'group' && currentTopicId && message.id && message.agentId) {
-                        const globalSettings = mainRendererReferences.globalSettingsRef.get();
-                        const enableConfirmation = globalSettings.enableRegenerateConfirmation !== false;
-                        if (enableConfirmation) {
-                            const currentChatHistoryArray = mainRendererReferences.currentChatHistoryRef.get() || [];
-                            const targetIndex = currentChatHistoryArray.findIndex(msg => msg && msg.id === message.id);
-                            const subsequentCount = targetIndex === -1
-                                ? 0
-                                : currentChatHistoryArray.slice(targetIndex + 1).filter(msg => Boolean(msg)).length;
-
-                            if (subsequentCount > 0) {
-                                const confirmRegenerate = await uiHelper.showConfirmDialog(
-                                    `该消息后已有 ${subsequentCount} 条后续发言，重新回复将移除当前消息并在群聊末尾重新生成。是否继续？`,
-                                    '重新回复确认',
-                                    '继续',
-                                    '取消',
-                                    false
-                                );
-
-                                if (!confirmRegenerate) {
-                                    uiHelper.showToastNotification("重新回复操作已取消", "info");
-                                    return;
-                                }
-
-                                const activeItem = mainRendererReferences.currentSelectedItemRef?.get?.();
-                                const activeTopicId = mainRendererReferences.currentTopicIdRef?.get?.();
-                                if (
-                                    !activeItem
-                                    || activeItem.type !== 'group'
-                                    || activeItem.id !== currentSelectedItem.id
-                                    || activeTopicId !== currentTopicId
-                                ) {
-                                    return;
-                                }
-                            }
-                        }
-
-                        // 调用群聊重新回复的IPC接口
-                        if (mainRendererReferences.electronAPI && mainRendererReferences.electronAPI.redoGroupChatMessage) {
-                            mainRendererReferences.electronAPI.redoGroupChatMessage(
-                                currentSelectedItem.id,
-                                currentTopicId,
-                                message.id,
-                                message.agentId
-                            );
-                            uiHelper.showToastNotification("已开始重新生成回复", "success");
-                        } else {
-                            uiHelper.showToastNotification("群聊重新回复功能暂时不可用", "warning");
-                        }
+                    // 群聊的重做与右键菜单是同一条路（messageContextMenu.handleGroupRedo）
+                    if (typeof callbacks.handleGroupRedo === 'function') {
+                        await callbacks.handleGroupRedo(message);
                     } else {
-                        uiHelper.showToastNotification("无法重新回复：缺少群聊上下文信息。", "error");
+                        uiHelper.showToastNotification("重新回复功能暂时不可用", "warning");
                     }
                 } else {
                     // 非群聊重新回复逻辑（条件二次确认已统一收口于 handleRegenerateResponse 内部）
