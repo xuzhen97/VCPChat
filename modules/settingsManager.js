@@ -650,11 +650,7 @@ const settingsManager = (() => {
                             if (avgColor) {
                                 electronAPI.saveAvatarColor({ type: 'agent', id: agentId, color: avgColor })
                                     .then((saveColorResult) => {
-                                        if (saveColorResult && saveColorResult.success) {
-                                            if (refs.currentSelectedItemRef.get().id === agentId && refs.currentSelectedItemRef.get().type === 'agent' && messageRenderer) {
-                                                messageRenderer.setCurrentItemAvatarColor(avgColor);
-                                            }
-                                        } else {
+                                        if (!saveColorResult?.success) {
                                             console.warn(`Failed to save agent ${agentId} avatar color:`, saveColorResult?.error);
                                         }
                                     }).catch(err => console.error(`Error saving agent ${agentId} avatar color:`, err));
@@ -746,10 +742,6 @@ const settingsManager = (() => {
                     // Update other UI parts via callbacks or direct calls if modules are passed in
                     if (mainRendererFunctions.updateChatHeader) {
                         mainRendererFunctions.updateChatHeader(`与 ${newConfig.name} 聊天中`);
-                    }
-                    if (messageRenderer) {
-                        messageRenderer.setCurrentItemAvatar(updatedAgentConfig.avatarUrl);
-                        messageRenderer.setCurrentItemAvatarColor(updatedAgentConfig.avatarCalculatedColor || null);
                     }
                     if (selectedItemNameForSettingsSpan) {
                         selectedItemNameForSettingsSpan.textContent = newConfig.name;
@@ -1875,6 +1867,7 @@ const settingsManager = (() => {
 
         try {
             const result = await electronAPI.refreshModels();
+            if (result?.superseded) return;
             const models = Array.isArray(result?.models) ? result.models : await electronAPI.getCachedModels();
 
             let hotModelIds = [];
@@ -1892,7 +1885,9 @@ const settingsManager = (() => {
 
             populateModelList(models, currentModelSelectCallback, hotModelIds, favoriteModelIds);
 
-            if (Array.isArray(models) && models.length > 0) {
+            if (result?.success === false) {
+                uiHelper.showToastNotification(result.error || '刷新模型列表失败', 'error');
+            } else if (Array.isArray(models) && models.length > 0) {
                 uiHelper.showToastNotification(`模型列表已刷新，共 ${models.length} 个模型`, 'success');
             } else {
                 uiHelper.showToastNotification('模型列表刷新完成，但服务器未返回可用模型', 'warning');

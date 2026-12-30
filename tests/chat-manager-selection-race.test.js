@@ -12,6 +12,7 @@ test.before(async () => {
         ...await import('../modules/chat/historyJsonEquality.js'),
         ...await import('../modules/chat/outgoingUserMessage.js'),
         ...await import('../modules/renderer/attachmentSortable.js'),
+        ...await import('../modules/renderer/messageAttachmentTransfer.js'),
         ...await import('../modules/renderer/unconfirmedSubmits.js'),
     };
 });
@@ -57,13 +58,14 @@ function createFixture(options = {}) {
     } });
     window.unconfirmedSubmits = () => unconfirmedStore;
     const chatManagerSource = fs.readFileSync('modules/chatManager.js', 'utf8')
+        .replace(/import\s*\{[^}]*\}\s*from\s*['"]\.\/renderer\/messageAttachmentTransfer\.js['"];\s*/, '')
         .replace(/import\s*\{\s*equalHistoryJson\s*\}\s*from\s*['"][^'"]+['"];\s*/, '')
         .replace(/import\s*\{\s*createOutgoingUserMessage\s*\}\s*from\s*['"][^'"]+['"];\s*/, '')
         .replace(/import\s*\{[^}]*\}\s*from\s*['"]\.\/chat\/contextCompaction(?:Service|State)\.js['"];\s*/g, '')
         .replace(/import\s*\{[\s\S]*?\}\s*from\s*['"]\.\/renderer\/attachmentSortable\.js['"];\s*/, '')
         .replace(/import\s*\{\s*publishConversationSelection\s*\}\s*from\s*['"][^'"]+['"];\s*/, '')
         .replace(/import\s*\{\s*unconfirmedSubmits\s*\}\s*from\s*['"][^'"]+['"];\s*/, '')
-        .replace(/\bexport\s+(?=const\s+chatManager\b)/, '');
+        .replace(/^export\s+(?=function\b|const\s+chatManager\b)/gm, '');
     // 切换完成时发出去的会话，记下来给断言用
     window.__publishedSelections = [];
     window.eval(`const publishConversationSelection = selection => window.__publishedSelections.push(selection);\n${chatManagerSource}\nwindow.__testChatManager = chatManager;`);
@@ -1455,6 +1457,22 @@ test('没能马上入场的消息改由暂挂队列显示；按停止交回时�
     } finally { fixture.dom.window.close(); }
 });
 
+test('整条撤回使用合并正文和所有附件，不被第一条发送缓存覆盖', async () => {
+    const fixture = createFixture({ coreSubmit: async () => ({ success: true, queued: true }) });
+    try {
+        await selectAdmissionFixture(fixture);
+        const input = fixture.window.document.getElementById('messageInput');
+        input.value = '前';
+        await fixture.chatManager.handleSendMessage();
+        const first = fixture.state().history.at(-1);
+        input.value = '新草稿';
+        fixture.chatManager.restoreSentDrafts([{ ...first, _mergedSubmitIds: ['second'], content: '前\n后',
+            attachments: ['a', 'b'].map(name => ({ name, src: '/' + name, _clientEditUid: name })) }]);
+        assert.equal(input.value, '前\n后\n\n新草稿');
+        assert.equal(fixture.state().attachedFiles.map(file => file._clientEditUid).join(','), 'a,b');
+    } finally { fixture.dom.window.close(); }
+});
+
 test('admission rejection preserves draft and attachments without optimistic history', async () => {
     const fixture = createFixture({
         coreSubmit: async () => ({ success: false, error: 'journal unavailable' }),
@@ -1566,7 +1584,7 @@ test('a file notification skipped during send is replayed after the send transac
     } finally { fixture.dom.window.close(); }
 });
 
-test('watcher starts after projection and compensates changes made before startup', async () => {
+test('history updates during projection are deferred and reconciled once without a legacy watcher', async () => {
     const fixture = createFixture();
     const entered = deferred();
     const gate = deferred();
@@ -1590,13 +1608,53 @@ test('watcher starts after projection and compensates changes made before startu
             { id: 'before-watcher', role: 'assistant', content: 'external', timestamp: 2 },
         ]);
         await fixture.chatManager.syncHistoryFromFile('agent-a', 'agent', 'topic-a');
+        await fixture.chatManager.syncHistoryFromFile('agent-a', 'agent', 'topic-a');
         assert.deepEqual(events, ['render']);
+        assert.equal(fixture.state().visibleMessageIds.includes('before-watcher'), false);
         gate.resolve();
         await selecting;
-        assert.deepEqual(events, ['render', 'rendered', 'watcher']);
-        assert.ok(fixture.state().history.some(m => m.id === 'before-watcher'));
+        assert.deepEqual(events, ['render', 'rendered']);
+        assert.equal(fixture.state().history.filter(m => m.id === 'before-watcher').length, 1);
         assert.equal(fixture.state().visibleMessageIds.filter(id => id === 'before-watcher').length, 1);
     } finally { fixture.dom.window.close(); }
+});
+
+test('跨楼层移动：目标消失、不可编辑或源 UID 已变时保持原历史', () => {
+    const { transferMessageAttachment } = compactionDependencies;
+    const attachment = { name: 'note.txt', src: '/note.txt', _clientEditUid: 'first' };
+    const source = { id: 'a', role: 'user', attachments: [attachment] };
+    const target = { id: 'b', role: 'user' };
+    const request = { sourceMessageId: 'a', targetMessageId: 'b', sourceIndex: 0, sourceUid: 'first', attachment };
+    for (const history of [
+        [source],
+        [source, { ...target, role: 'assistant' }],
+        [source, { ...target, vcpContextCheckpoint: true }],
+        [source, { ...target, contextCompaction: { kind: 'checkpoint' } }],
+        [{ ...source, attachments: [{ ...attachment, _clientEditUid: 'other' }] }, target],
+    ]) {
+        const before = structuredClone(history);
+        assert.equal(transferMessageAttachment(history, request), history);
+        assert.deepEqual(history, before);
+    }
+});
+
+test('跨楼层移动：按最新 UID 定位并一次更新两端，不修改输入历史', () => {
+    const { transferMessageAttachment } = compactionDependencies;
+    const attachment = { name: 'note.txt', src: '/note.txt', _clientEditUid: 'first', hiddenInContext: true };
+    const other = { ...attachment, _clientEditUid: 'other' };
+    const history = [
+        { id: 'a', role: 'user', attachments: [other, attachment] },
+        { id: 'b', role: 'user', attachments: [] },
+    ];
+    const before = structuredClone(history);
+    const next = transferMessageAttachment(history, {
+        sourceMessageId: 'a', targetMessageId: 'b', sourceIndex: 0, sourceUid: 'first', attachment,
+    });
+    assert.deepEqual(history, before);
+    assert.deepEqual(next[0].attachments, [other]);
+    assert.equal(next[1].attachments.length, 1);
+    assert.equal(next[1].attachments[0]._clientEditUid, 'first');
+    assert.equal(next[1].attachments[0].hiddenInContext, true);
 });
 
 test('attachment upload preserves concurrent durable replies and local placeholders', async () => {

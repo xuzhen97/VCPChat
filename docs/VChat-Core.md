@@ -40,7 +40,7 @@
 - 替换历史里已有的消息时沿用它原来的 `timestamp`：消息进历史的时间由核心定，改写方手里的可能是入场之前的那份。要改时间只能整体替换。
 - 内容没变的消息沿用原来的字节（比较方式同 JS 对 `JSON.stringify` 结果的比较：数字按值，键按顺序）；整份都没变时不重写文件，也不产生 `changes`。
 - 版本：历史文件内容的 SHA-256（十六进制）。每次 `history` 命令返回改动后的版本；空命令只返回当前版本。带 `expect` 时，只有文件仍是该版本才修改，否则以 `CONFLICT` 拒绝：先核对版本，被拒的命令什么都不改，命中排队中、待退回消息的 `upsert` 也不生效。读—算—写的写入口（压缩、分支）应带上。
-- 回复进行中：按标识的增改与删除随时可做，回复保存时仍放回原位；但不能删除进行中的回复所回应的那条消息，也不能增改或删除回复本身，否则以 `CONFLICT` 拒绝（先停止）。整体替换只在请求尚未发出时允许（空闲、暂停、等待主进程组装或压缩），请求发出后到回复存好之前拒绝。
+- 回复进行中：按标识的增改与删除随时可做，回复保存时仍放回原位；但不能删除进行中的回复所回应的那条消息，也不能增改或删除回复本身，否则以 `CONFLICT` 拒绝（先停止）。整体替换只在请求尚未发出时允许（空闲、暂停、等待主进程取材、裁决或压缩），请求发出后到回复存好之前拒绝。
 - 还没进历史的消息（排队中、待退回）：`upsert` 命中它们时就地更新，不进历史；之后入场或退回的是更新后的那份。`waiting` 命令给出这些消息的全文，供附件编辑查找引用。改排队消息里的附件就是这两步：`waiting` 找到带那个附件（按消息标识或旧哈希）的消息，改好后 `upsert` 回去；其间消息若已入场，同一条 `upsert` 改的是历史里的那份。
 - 话题不存在或已删除时以 `NOT_FOUND` 拒绝，不重建目录。新建话题（写入第一份空历史）不属于聊天事务，仍由主进程完成。
 
@@ -59,6 +59,7 @@
 | `stop.reply`、`stop.round` | `stop` 认 `reply`、`round`，对不上的答复 `stale: true` |
 | `materials.ask` | 组装缺材料时在主进程事件流上发 `materials` |
 | `submit.receipt` | `submit` 的回执与 `replayed` |
+| `submit.unlessSent` | `submit` 的 `unlessSent` |
 | `history.expect` | `history` 的 `expect` 基线 |
 
 新增一项对外的行为时在清单里加一个名字（`rust_chat_data_service/src/core/mod.rs` 的 `CAPABILITIES`）；主进程用到了才加进 `REQUIRED_CAPABILITIES`。
@@ -67,7 +68,7 @@
 
 | 接口 | 内容 |
 |---|---|
-| `POST /v1/chat/submit` | `topic`，以及 `message`、`removeFrom`、`trigger`、`prompt`、`immediate`、`options`、`receipt`（群聊另有 `speakers`、`remove`、`opening`）；意图落盘后返回 `{ id?, message_id?, replayed, queued }` |
+| `POST /v1/chat/submit` | `topic`，以及 `message`、`removeFrom`、`trigger`、`prompt`、`immediate`、`options`、`receipt`、`unlessSent`（群聊另有 `speakers`、`remove`、`opening`）；意图落盘后返回 `{ id?, message_id?, replayed, queued }` |
 | `POST /v1/chat/stop` | 停止当前回复并清空排队；带 `retractWithinMs` 且提问入场不超过这么久时，连同提问撤回。`reply`（回复标识）、`round`（群聊的轮次标识）指明要停的是哪一个，见下。群聊另有 `scope`（见“群聊”） |
 | `POST /v1/chat/discard` | `topic`。删除话题之前调用：停下回复且不保存，排队、待退回的消息与记录一并丢弃。可以重复调用，没有事务的话题也不算错；只在主进程使用 |
 | `POST /v1/chat/hold` | `topic`。占住一个空闲的话题（归档、搬移之前），返回 `lease`；话题有回复、排队、待退回的消息或已被占住时以 `CONFLICT` 拒绝 |
@@ -79,13 +80,12 @@
 | `POST /v1/chat/resume` | `topic`。继续暂停的排队 |
 | `POST /v1/chat/confirm-returned` | `topic`、`ids`。退回的消息已放回输入框 |
 | `POST /v1/chat/host` | 主进程的事件流：全部话题的视图，另加 `prepare`、`materials`，以及回复发出时的 `sent` |
-| `POST /v1/chat/preparing` | `topic`、`id`：这次组装要先压缩上下文，时限放宽（目前主进程没有调用方） |
-| `POST /v1/chat/prepared` | 答复 `prepare`：群话题给请求体与地址或裁决；单聊话题只答 `compacted: true`；或失败原因 |
+| `POST /v1/chat/prepared` | 答复 `prepare`：群话题给 JEV 裁决（`plan`）；单聊话题只答 `compacted: true`；或失败原因 |
 | `POST /v1/chat/runtime` | 主进程整份推送的运行态（数据目录、当前曲目、系统提示词的追加段落、话题首页、UTC 偏移表），只放在内存里 |
 | `POST /v1/chat/materials` | 答复 `materials`：与 `needs` 按下标对应的材料，或失败原因 |
 
 - 停止指明对象：调用方看到的那条回复，在停止到达时可能已经结束，下一条已经开始。`stop` 带 `reply` 时，只有当前回复正是这一条才停；带 `round` 时（只用于群话题，单聊带它以 `INVALID_REQUEST` 拒绝），只有进行中的正是这一轮才停；两样都带则都要对得上。对不上的什么都不做，答复带 `stale: true`。都不带时照旧停下话题此刻的回复（没有回复在显示、只清排队时这样用）。窗口里的入口一律带上：指着某条回复的（“中止回复”、桌宠、辅助对话、语音、划词、独立聊天）带 `reply`，群聊的停止按钮与“中止群聊”带 `round`；辅助窗口重置或关闭时，没有回复在进行就不发停止（暂停的排队留在话题里）。
-- 发送、重新回复、续写、心跳都是 `submit`：`removeFrom` 从这条消息起移除；没有 `message` 时只请求回复；`immediate` 在话题忙时拒绝而不排队。
+- 发送、重新回复、续写、心跳都是 `submit`：`removeFrom` 从这条消息起移除；没有 `message` 时只请求回复；`immediate` 在话题忙时拒绝而不排队。`unlessSent: true`（只对非用户消息、`trigger: "reply"` 有效）：排队期间这个话题有请求发出时，这条消息入场时不再请求回复，因为那次请求已看到它报告的事；请求由它自己引起、或在它排队之前已发出的，不算；群话题只算 `speakers` 里成员的请求，别的成员说过不替他回应。
 - 回执（`submit` 的 `receipt: { key, fingerprint }`，各 1 到 256 个字符）：同一个 `key` 再来时，不看消息、不再排队，原样给出第一次的答复 `{ id, message_id, queued }` 并带 `replayed: true`，哪怕那项意图早已处理完、程序重启过；`fingerprint` 不同则以 `CONFLICT` 拒绝。回执记在话题的记录文件里，每个话题只留最近 32 条、最多 30 天，随话题的 `discard` 一起清除；超出的旧回执被忘掉后，重发仍按消息标识去重。只剩回执的话题没有所有者。
 - 占住（`hold`）期间到达的 `submit`、`import`、`history` 不拒绝也不丢：在核心里等着，`release` 之后按到达的先后照常处理；话题若在这期间被删除或搬走，它们以 `NOT_FOUND` 结束，原文留在调用方。这三种命令会写历史或引出回复，不能与归档、搬移同时进行。持有方 30 秒内没有放开的，核心自动放开。其他命令不受影响。
 - `import`：按消息标识，已在排队、待退回、正在回复或历史里的不再接收，所以可以重复提交；用户消息一律请求回复，其余按 `trigger`。给了 `paused` 且确有新接收的排队时，排队先暂停并显示这个原因，等用户继续。话题不存在时以 `NOT_FOUND` 拒绝。
@@ -130,6 +130,7 @@ GET /v1/chat/attachments/5f1c…?thumb=200
 
 - 插件回信与派工、桌宠闲聊统一走 `modules/services/topicSubmission.js`，单聊与群聊话题都交给 `submit`（群话题的 `ownerType` 为 `group`，不带 `prompt`）。窗口里的发送、重新回复、续写、心跳、停止，以及群聊的邀请、JEV 开场与继续、重做，都是 `chatCoreCommand`。
 - 群话题的 `prepare`（`kind:"plan"`，JEV 裁决）由主进程的 `modules/services/chatCoreGroup.js` 答复，不转给窗口；它同时照事件流做一轮结束后的自动命名。成员的请求体由核心组装，调用轨迹由 `chatCoreEffects.js` 照 `sent` 记录。
+- 后台结果：`modules/services/asyncResultDelivery.js`。派出后台任务时工具结果里的 `{{VCP_ASYNC_RESULT::插件::任务}}` 存在哪个话题的历史里，结果就属于哪个话题。收到 VCPLog 的 `plugin_callback_notification` 时，在近一天写过的话题里找这个占位符（只认助手回复里的），作为署名“后台任务”的来信交给那个话题，请发起的 Agent 接着做（`unlessSent`，群话题用 `speakers` 请发出占位符的成员接着说）。消息标识与回执按“插件 + 任务”生成，重交不多一条、不多一轮；交不成的 30 秒、2 分钟、10 分钟后再交。服务器不需要知道结果送去哪里；Chat 没连着时收不到推送，结果照样在下一次对话时填进占位符，只是不另写来信。
 - 派工的幂等凭据是话题配置里的 `taskDispatch` 与固定的首条消息标识；核心按标识去重，重发不重复写入、不重复回复。
 - 主进程交出去的 `submit` 一律带回执（调用方没给的由 `chatCoreHost` 生成）：没等到答复（超时、连接断开）时带着同一份回执再问，核心已经收下的原样答复（`replayed`），只有明确被拒或根本没发出去才算失败；始终问不到的以 `SUBMIT_UNCONFIRMED` 如实说明，答复里带着这次用的 `receipt`。窗口把草稿放回输入框时记下这份回执与消息标识（`modules/renderer/unconfirmedSubmits.js`，存在 `localStorage`，窗口重新加载后仍在）；用户原样重发时带上同一份，已经收下的不会多出一条。草稿改过、被清掉或过了一天的，按新消息发。会在占住的话题上等着的 `submit`、`import`、`history` 等 45 秒，比核心替持有方占的 30 秒久。
 - 心流锁的派工请求一步一记：`pending` →（认领）`claimed` →（第一轮心跳已交给核心）`consumed`。第一轮心跳带回执 `flowlock:<requestId>`；停在 `claimed` 的请求下次启动时接着做，不漏也不多发一轮。
@@ -180,7 +181,7 @@ GET /v1/chat/attachments/5f1c…?thumb=200
 - 每条要回复的消息入场时都选一次人（顺序、自然随机、JEV 的点名），**新计划取代旧计划里还没发言的人**；受邀而尚未发言的成员留在新计划最前。选不出人（如仅邀请模式）就不开这一轮。发信的成员不回应自己。选人只读 `AppData/AgentGroups/<群>/config.json` 与各成员的 `name`。
 - 一位成员的回复失败（上游报错、超时）不停下这一轮，后面的人照常说。请求组装失败或超时则暂停，这位成员回到计划最前，用户继续时重来。
 - 群聊不在工具返回处让出，也不做上下文预算：消息等当前成员说完再入场。停止不撤回提问。请求没发出就被停止的发言不留消息。
-- 存入历史的回复写发言成员：`role, name, agentId, model?, modelSource?, content…, timestamp, id, isGroupMessage, groupId, topicId, avatarUrl, avatarColor, isThinking, finishReason`；`model` 到 `avatarColor` 来自 `prepared` 的 `author`。
+- 存入历史的回复写发言成员：`role, name, agentId, model?, modelSource?, content…, timestamp, id, isGroupMessage, groupId, topicId, avatarUrl, avatarColor, isThinking, finishReason`；`model` 到 `avatarColor` 来自核心组装出的 `author`（`rust_chat_data_service/src/core/context/group.rs`）。
 - 异常退出：已发出的那条补存为失败；计划保留并暂停，用户继续后接着请下一位。等着的裁决作废，继续时重新请求。只停后续的一轮、以及没人要说也不用裁决的一轮，重启后不再保留。
 - 游戏群不经核心发言：`submit` 以 `CONFLICT` 拒绝。群配置读不到时以 `NOT_FOUND` 拒绝。
 
@@ -189,22 +190,15 @@ GET /v1/chat/attachments/5f1c…?thumb=200
 | 命令 | 内容 |
 |---|---|
 | `submit` 的 `speakers: [成员]` | 邀请：一轮进行中则插到计划最前（已在计划里的同一位不再说第二遍；他还没做的重做各留各的），否则开一轮只有他们。须是活跃成员。带 `prompt` 时只给这一位 |
-| `submit` 的 `remove: 消息标识` | 重做，须与恰好一位 `speakers` 同用、不带消息：那条消息须是这位成员的回复（空闲时当场核对，不符以 `CONFLICT` 拒绝；排队的在轮到它时不符则作废）。那一条在后端开始答复这位成员的请求时才移除（同重新回复：`prepare` 与视图带 `replaces`），新回复落在末尾。同一位成员的几项重做一起在等时各做各的（每项换掉自己那一条，后到的先做）；同一条消息的重做只做一次 |
+| `submit` 的 `remove: 消息标识` | 重做，须与恰好一位 `speakers` 同用、不带消息：那条消息须是这位成员的回复（空闲时当场核对，不符以 `CONFLICT` 拒绝；排队的在轮到它时不符则作废）。那一条在后端开始答复这位成员的请求时才移除（同重新回复：视图带 `replaces`，组装时当它不存在），新回复落在末尾。同一位成员的几项重做一起在等时各做各的（每项换掉自己那一条，后到的先做）；同一条消息的重做只做一次 |
 | `submit` 的 `opening` | 只用于 JEV 群，不带消息与发言者。`"random"`：随机一位开场，开新的一轮；`"continue"`：下一次裁决不得收场，自主裁决的次数重新算 |
 | `stop` 的 `scope` | 缺省 `all`：中止当前回复，清空计划，排队里的用户消息退回。`round`：当前回复说完，计划清空、排队退回（视图里 `closing: true`）。`reply`：只中止当前这一位，计划继续。单聊只接受 `all`。三种都可带 `reply`、`round` 指明对象，对不上的不动（`stale: true`） |
 
 群话题不接受 `removeFrom`。有 `round` 的话题算忙（`immediate` 被拒，答复里 `queued: true`）。
 
-`prepare` 在群话题里有两种，都由主进程答复，时限与重连规则同前：
+群话题的 `prepare` 只有 `kind: "plan"`（JEV 发言裁决），由主进程 `modules/services/chatCoreGroup.js` 答复，时限与重连规则同前（群成员的请求体由核心 `rust_chat_data_service/src/core/context/group.rs` 直接组装并发出，见 `docs/VChat-Core-Group.md` §4）：
 
 ```jsonc
-// 请一位成员发言。除单聊已有的字段外多出 kind、speaker、round、invited
-{"kind":"reply","topic":G,"id":"reply_…","speaker":"a2","round":"round_…","invited":false,
- "answers":"msg_1","automatic":false,"continuation":false,"compress":false,"prompt":null,"options":null,"replaces":[]}
-// 答复：request 里多一个 author；agentId 须是 speaker
-{"topic":G,"id":"reply_…","request":{"transport":{…},"body":{…},"name":"Nova",
-   "author":{"agentId":"a2","avatarUrl":null,"avatarColor":"rgb(…)","model":"…","modelSource":"agent"}}}
-
 // JEV 裁决。autonomous 是这一轮已经做过的裁决次数；invited 是上次裁决之后受邀发过言的成员
 {"kind":"plan","topic":G,"id":"plan_…","round":"round_…","answers":"msg_1","autonomous":0,
  "forceContinue":false,"spoken":{"a1":1},"invited":[]}
@@ -212,7 +206,7 @@ GET /v1/chat/attachments/5f1c…?thumb=200
 {"topic":G,"id":"plan_…","plan":{"speakers":["a3","a1"],"stop":null}}
 ```
 
-- 单聊话题的 `prepare` 只有 `kind:"compact"`（见上）。
+- 单聊话题的 `prepare` 只有 `kind: "compact"`（见上）。
 - 等裁决期间有意图入场（消息、邀请），这次裁决作废，迟到的答复以 `CONFLICT` 拒绝，随后重新请求。裁决失败或超时：暂停并说明原因，计划原样保留。
 - 自主裁决达到 `modeSettings.jev.maxAutonomousRounds`（开轮时读取）后不再请求，这一轮结束；用户消息开新的一轮，次数从零算。
 
@@ -225,7 +219,7 @@ GET /v1/chat/attachments/5f1c…?thumb=200
 ## 不在核心内的部分
 
 - 单聊的上下文压缩（压缩请求、摘要与历史改写）由主窗口完成。
-- 群成员的请求体与 JEV 裁决由主进程完成。
+- 群聊的 JEV 发言裁决（`prepare` 的 `kind: "plan"`）由主进程（`modules/services/chatCoreGroup.js`）完成；群成员请求体的组装与流式收发在核心内完成（见 `docs/VChat-Core-Group.md`）。
 - 游戏模式的群不经核心发言，由 `modules/ipc/gameHandlers.js` 自己发请求；公开事件经 `HistoryMutationQueue` 化成 `history` 命令。
 - 话题历史的其他改动（编辑、删除、分支、压缩提交、附件、工具卡片、插件）在主进程的 `HistoryMutationQueue` 汇合，由 `modules/services/coreHistoryWriter.js` 化成 `history` 命令：读文件时记下版本，写时带 `expect`；能按标识表达的用 `upsert` / `remove`，否则整体替换。
 - 新建话题（含辅助对话子话题）的第一份空历史仍由 JS 写文件，此后归核心。

@@ -8,7 +8,7 @@ const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
-const { BrowserWindow, ipcMain, clipboard } = require('electron');
+const { app, BrowserWindow, ipcMain, clipboard } = require('electron');
 const tmp = require('tmp');
 const chokidar = require('chokidar');
 const { CommandOutputParser, CommandTerminalProjection } = require('./command-output-parser');
@@ -744,8 +744,13 @@ function readPositiveInt(content, name, fallback, max) {
     return Number.isInteger(value) && value > 0 ? Math.min(value, max) : fallback;
 }
 
+function assertNotQuitting() {
+    if (app?.isQuitting) throw new Error('应用正在退出，终端已停止接收请求。');
+}
+
 function getPool() {
     if (terminalPool) return terminalPool;
+    assertNotQuitting();
     terminalPool = createTerminalPool({
         maxAgentTerminals: defaultConfig.poolMax,
         queueLimit: defaultConfig.queueLimit,
@@ -1145,6 +1150,7 @@ function resetEditor(terminal) {
  * 交互标志、执行租约由调用方经终端池处理，这里只管 PTY。
  */
 function createNewPtySession(terminal) {
+    assertNotQuitting();
     resetEditor(terminal);
     if (terminal.pendingCleanup) terminal.pendingCleanup();
     terminal.activeAbort = null;
@@ -2358,6 +2364,7 @@ function detachedResult(job, mode) {
     }[mode] || '';
     const sofar = liveJobOutput(job);
     return {
+        [Symbol.for('vcp.audit.outcome')]: mode === 'timeout' ? 'backgrounded_on_sync_timeout' : 'backgrounded_explicit',
         content: [{
             type: 'text',
             text: `命令已转为后台任务 ${job.taskId}（终端 ${terminal.id}）。${reason}\n`
@@ -2515,10 +2522,14 @@ function listTerminals() {
 }
 
 async function processToolCall(args, executionContext = {}) {
+    assertNotQuitting();
     try {
         const rawResult = await processToolCallInternal(args, executionContext);
         refreshBeforeEgress();
-        return redactToolResult(rawResult);
+        const clean = redactToolResult(rawResult);
+        const outcome = Symbol.for('vcp.audit.outcome');
+        if (rawResult?.[outcome]) clean[outcome] = rawResult[outcome];
+        return clean;
     } catch (error) {
         if (error && typeof error.message === 'string') {
             refreshBeforeEgress();

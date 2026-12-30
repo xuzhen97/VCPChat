@@ -15,6 +15,9 @@ function parseTruthReceipt({ cmd = '', exitCode = null, stdout = '', stderr = ''
     let passed = 0, failed = 0, skipped = 0, ignored = 0, filteredOut = 0, total = 0;
     let explicitFail = false;
     const pytestCmd = /\bpytest\b/i.test(cmd);
+    const leanCmd = /\b(?:lake\s+(?:build|env\s+lean|test)|leanchecker|verify_gate\.py)\b/i.test(cmd);
+    let leanSorryCount = 0;
+    let leanErrorCount = 0;
     // Keep summaries separate: one run's pass count cannot complete another's missing footer.
     for (const stream of [stdout, stderr]) {
         let node = null;
@@ -91,7 +94,29 @@ function parseTruthReceipt({ cmd = '', exitCode = null, stdout = '', stderr = ''
                 }
             }
         }
+        if (leanCmd) {
+            for (const raw of lines) {
+                const l = raw.trim();
+                if (/declaration uses ['`]sorry['`]/i.test(l)) {
+                    leanSorryCount += 1;
+                } else if (/^error:|:\d+:\d+:\s*error:/i.test(l)) {
+                    leanErrorCount += 1;
+                }
+            }
+        }
         closeNode();
+    }
+    if (leanCmd && !runners.size) {
+        runners.add('lean');
+        if (leanErrorCount > 0 || (exitCode !== null && exitCode !== 0)) {
+            explicitFail = true;
+            failed += Math.max(1, leanErrorCount);
+        } else {
+            passed += 1;
+        }
+        if (leanSorryCount > 0) {
+            reasons.add(`CONTAINS_SORRY_${leanSorryCount}`);
+        }
     }
     if (!runners.size) return null;
     return finalizeReceipt({ runner: [...runners].join('+'), exitCode, total, passed, failed,
@@ -198,4 +223,32 @@ function formatTruthReceiptHint(receipt, drift = null) {
     return lines.join('\n');
 }
 
-module.exports = { parseTruthReceipt, probeLiveBinaryDrift, formatTruthReceiptHint };
+// Presentation only: never feed a folded stream back into the verdict or the process result.
+function testOutputView(cmd, stdout, receipt) {
+    if (receipt?.runner !== 'node-test' || receipt.verdict !== 'PASS' || receipt.passed < 4 ||
+        receipt.passed !== receipt.total || !stdout || !/^(?:[\w]+=[\w./:-]+[ \t]+)*node[ \t]+--test(?:[ \t]+[\w./:=@-]+)*$/.test(cmd.trim())) return stdout;
+    const lines = stdout.split('\n');
+    const visible = [];
+    let count = 0, summaries = 0;
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (/^(?:ℹ|#) tests \d+\r?$/.test(line)) summaries++;
+        if (/^ *✔ [^\r\n]+ \(\d+(?:\.\d+)?ms\)\r?$/.test(line)) {
+            count++;
+            continue;
+        }
+        // Only flat, ordinary TAP successes. Keep unknown YAML/diagnostics verbatim.
+        if (line.startsWith('# Subtest: ') && !line.includes('\x1b') &&
+            lines[i+1]?.replace(/\r$/, '') === `ok ${count+1} - ${line.slice(11).replace(/\r$/, '')}` &&
+            /^  ---\r?$/.test(lines[i+2]) && /^  duration_ms: \d+(?:\.\d+)?\r?$/.test(lines[i+3])) {
+            const end = i + (/^  type: 'test'\r?$/.test(lines[i+4]) ? 5 : 4);
+            if (/^  \.\.\.\r?$/.test(lines[end])) { count++; i = end; continue; }
+        }
+        visible.push(line);
+    }
+    if (count !== receipt.passed || summaries !== 1) return stdout;
+    const view = `[已折叠 ${count} 条通过明细；full=true 显示原输出]\n` + visible.join('\n');
+    return Buffer.byteLength(view) < Buffer.byteLength(stdout) ? view : stdout;
+}
+
+module.exports = { parseTruthReceipt, probeLiveBinaryDrift, formatTruthReceiptHint, testOutputView };

@@ -31,6 +31,7 @@ mod field_slice;
 mod code_unit;
 mod watcher;
 mod sfc;
+mod lean;
 mod symbols;
 mod geo;
 mod component;
@@ -153,7 +154,7 @@ pub(crate) fn handle_index_rpc(state: &mut State, method: &str, params: &Value) 
                 .or_else(|| path_opt.and_then(|p| Lang::from_path(Path::new(p))))
             {
                 let mut o = symbols::outline(lang, text, &mut state.parser).map_err(|e| fail("PARSE_FAILED", e))?;
-                if o.has_error {
+                if o.has_error && lang != Lang::Lean {
                     // 二期②：语法破损时用几何拱修正符号边界（保守止血）
                     geo::heal_outline(&mut o, text, geo::ScanStyle::for_lang(lang));
                 }
@@ -212,12 +213,17 @@ pub(crate) fn handle_index_rpc(state: &mut State, method: &str, params: &Value) 
                 .and_then(Value::as_u64)
                 .unwrap_or(native_search::DEFAULT_MAX_FILES as u64)
                 .clamp(1, 500_000) as usize;
-            let r = native_search::list_files_native(
+            let include_hash = params
+                .get("hash")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let r = native_search::list_files_native_with_hash(
                 &mut state.cache,
                 &PathBuf::from(root),
                 &str_list(params, "glob"),
                 &str_list(params, "ignoreDirs"),
                 max_files,
+                include_hash,
             )
             .map_err(|e| fail("SEARCH_FAILED", e))?;
             serde_json::to_value(r).map_err(|e| fail("INTERNAL", e.to_string()))
@@ -343,6 +349,7 @@ pub(crate) fn handle_index_rpc(state: &mut State, method: &str, params: &Value) 
                     text,
                     str_param(params, "symbol"),
                     include_nested,
+                    params.get("readSites").and_then(Value::as_bool).unwrap_or(false),
                 )
                 .map_err(|e| fail("CODE_UNIT_FAILED", e))
         }
@@ -410,10 +417,16 @@ pub(crate) fn handle_index_rpc(state: &mut State, method: &str, params: &Value) 
                 budget: params.get("budget").and_then(Value::as_u64).map(|n| n as usize),
                 ignore_dirs: str_list(params, "ignoreDirs"),
             };
-            Ok(field_slice::analyze_request(
+            let bridge = params.get("bridge").map(|v| serde_json::from_value(v.clone()))
+                .transpose().map_err(|_| fail("INVALID_PARAMS", "invalid fieldSlice bridge"))?;
+            let selection = params.get("selection").map(|v| serde_json::from_value(v.clone()))
+                .transpose().map_err(|_| fail("INVALID_PARAMS", "invalid fieldSlice selection"))?;
+            Ok(field_slice::analyze_with_bridge(
                 req,
                 Some(&mut state.slice_cache),
                 Some(&mut state.cache),
+                bridge,
+                selection,
             ))
         }
         "contractCheck" | "index.contractCheck" => {

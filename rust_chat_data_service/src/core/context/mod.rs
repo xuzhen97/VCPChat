@@ -29,6 +29,7 @@ use body::{Message, Meta};
 use jsx::{blank, has, is, is_true, obj, replace_literal_all, str_of, string_of, text, text_of, truthy};
 
 const DEFAULT_INVITE: &str = "[系统提示:] 话题中有新的伙伴留言，现在请结合上下文回应。需要回信时可自行调用 TopicSponsor；无需回信时正常回复即可。";
+
 const CONTINUE_PROMPT: &str = "[系统提示:] 请结合最新上下文继续刚才的任务。";
 const CANVAS_PLACEHOLDER: &str = "{{VCPChatCanvas}}";
 const WORKSPACE_HINT: &str = "{{VCPChatWorkSpace";
@@ -82,6 +83,15 @@ impl Options {
     }
 }
 
+/// 单聊主场里的受邀访客轮次信息。
+pub struct Guest {
+    pub agent_id: String,
+    pub host_name: JsStr,
+    pub config: Value,
+    /// 访客头像文件名与修改时间（取不到时间时为 None）。
+    pub avatar: Option<(String, Option<f64>)>,
+}
+
 /// 只依赖文件的输入，由 [`inputs::load`] 读出。
 pub struct Inputs {
     pub request: Request,
@@ -94,6 +104,14 @@ pub struct Inputs {
     pub rules_user: Option<Value>,
     pub rules_official: Option<Value>,
     pub songlist: Option<Value>,
+    /// 单聊主场里的受邀访客上下文；话题主轮次为 None。
+    pub guest: Option<Guest>,
+}
+
+impl Inputs {
+    fn speaker_config(&self) -> &Value {
+        self.guest.as_ref().map_or(&self.config, |g| &g.config)
+    }
 }
 
 /// 主进程推送的运行态：小、变化少，核心放在内存里。
@@ -197,7 +215,7 @@ pub fn validate(inputs: &Inputs) -> Result<Transport, Failure> {
 }
 
 pub fn build(inputs: &Inputs, runtime: &Runtime, materials: &Materials) -> Result<Built, Failure> {
-    let Inputs { request, config, .. } = inputs;
+    let request = &inputs.request;
     let transport = validate(inputs)?;
     let history = inputs.history.as_arr().unwrap_or_default();
     let owner = &request.owner_id;
@@ -208,7 +226,8 @@ pub fn build(inputs: &Inputs, runtime: &Runtime, materials: &Materials) -> Resul
     if !needs.is_empty() {
         return Err(Failure::Missing(unique(needs)));
     }
-    let name = system::agent_name(config, owner);
+    let active_id = inputs.guest.as_ref().map_or(owner.as_str(), |guest| guest.agent_id.as_str());
+    let name = system::agent_name(inputs.speaker_config(), active_id);
     Ok(Built { body: body.into_bytes(), transport, name: str_of(Some(&name)).map(String::from_utf16_lossy) })
 }
 
@@ -261,7 +280,8 @@ fn window_side(
     let request = &inputs.request;
     // 续写与自动回复时不认“当前用户消息”。
     let answers = request.answers.as_deref().filter(|id| !id.is_empty() && !request.automatic && !request.continuation);
-    let assembly = Assembly { readable: readable(inputs), current: answers, temporary: temporary_prompt(request), frames: true };
+    let temporary = temporary_prompt(request);
+    let assembly = Assembly { readable: readable(inputs), current: answers, temporary, frames: true };
     assemble(inputs, &assembly, runtime, materials, needs)
 }
 
@@ -291,6 +311,7 @@ pub fn assemble(
     let strip_rules = config.get("stripRegexes").and_then(Value::as_arr).unwrap_or_default();
     let depths = turns::depths(readable);
 
+
     let retained = select::window(select::effective(readable), config);
     let mut outbound: Vec<Value> = retained.into_iter().flat_map(select::expand_hosted).collect();
     let prompt_at = temporary.map(|prompt| {
@@ -308,6 +329,7 @@ pub fn assemble(
             _ => false,
         };
         let checkpoint = select::is_checkpoint(message);
+
         let mut parts = if checkpoint {
             // 快照原文不经过任何处理。
             content::parts_of(Some(&Value::Str(text_of(message.get("content")))))
@@ -330,12 +352,14 @@ pub fn assemble(
                 let replacement = canvas_text(materials, needs);
                 content::update_first_text(&mut parts, |body| replace_literal_all(&body, &u(CANVAS_PLACEHOLDER), &replacement));
             }
+
         }
         let tool_calls = message.get("tool_calls").filter(|calls| calls.truthy());
         let empty = parts.iter().all(|part| {
             is(part.get("type"), "text") && matches!(part.get("text"), None | Some(Value::Null)) | str_of(part.get("text")).is_some_and(blank)
         });
         let silent_call = is(role, "assistant") && tool_calls.is_some_and(Value::length_truthy) && empty;
+
         messages.push(Message {
             role: role.cloned(),
             content: if silent_call { Value::Null } else { body::flatten(parts) },
@@ -347,7 +371,17 @@ pub fn assemble(
         });
     }
 
-    let mut prompt = system::base_prompt(config, &request.owner_id, &request.topic_id, runtime);
+    let mut prompt = match &inputs.guest {
+        Some(guest) => system::base_prompt_for(
+            &guest.config,
+            &guest.agent_id,
+            &request.owner_id,
+            &request.topic_id,
+            runtime,
+            Some((config, &guest.host_name)),
+        ),
+        None => system::base_prompt(config, &request.owner_id, &request.topic_id, runtime),
+    };
     // 提交方给的追加文字是提示词的最后一段：去掉两端空白接上，后面的后缀规则与工作区展开对它同样生效。
     if let Some(append) = request.options.system_append.as_deref().map(trim).filter(|append| !append.is_empty()) {
         if !prompt.is_empty() {
@@ -380,6 +414,7 @@ pub fn assemble(
     }
     (messages, rules::hosted_fc(&rules))
 }
+
 
 /// 历史里带 id 和数字时间戳的消息才有时间绑定（`attachTimestampMetadata`）。
 fn meta_of(message: &Value) -> Option<Meta> {

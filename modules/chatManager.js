@@ -1,3 +1,4 @@
+import { resolveTargetAttachmentSlot, transferMessageAttachment } from './renderer/messageAttachmentTransfer.js';
 // modules/chatManager.js
 import { equalHistoryJson } from './chat/historyJsonEquality.js';
 import { createOutgoingUserMessage } from './chat/outgoingUserMessage.js';
@@ -5,6 +6,230 @@ import { publishConversationSelection } from './ui-system/sources/conversation-c
 import { effectiveContextHistory, isContextCheckpoint } from './chat/contextCompactionState.js';
 import { createContextCompactionService } from './chat/contextCompactionService.js';
 import { unconfirmedSubmits } from './renderer/unconfirmedSubmits.js';
+import { createReadingPositionStore } from './chat/readingPositions.js';
+
+function* mentionTextSegments(text) {
+    const TAB_WIDTH = 4;
+    const clone = cur => ({ text: cur.text, pos: cur.pos, col: cur.col, pad: cur.pad });
+    const leadingCols = cur => {
+        let cols = cur.pad;
+        let col = cur.col + cur.pad;
+        for (let i = cur.pos; i < cur.text.length; i++) {
+            const ch = cur.text[i];
+            if (ch === ' ') {
+                cols++;
+                col++;
+            } else if (ch === '\t') {
+                const step = TAB_WIDTH - (col % TAB_WIDTH);
+                cols += step;
+                col += step;
+            } else {
+                break;
+            }
+        }
+        return cols;
+    };
+    const consumeCols = (source, maxCols) => {
+        const cur = clone(source);
+        let left = maxCols;
+        while (left > 0) {
+            if (cur.pad > 0) {
+                const take = Math.min(cur.pad, left);
+                cur.pad -= take;
+                cur.col += take;
+                left -= take;
+                continue;
+            }
+            const ch = cur.text[cur.pos];
+            if (ch === ' ') {
+                cur.pos++;
+                cur.col++;
+                left--;
+            } else if (ch === '\t') {
+                const step = TAB_WIDTH - (cur.col % TAB_WIDTH);
+                cur.pos++;
+                if (step <= left) {
+                    cur.col += step;
+                    left -= step;
+                } else {
+                    cur.col += left;
+                    cur.pad = step - left;
+                    left = 0;
+                }
+            } else {
+                break;
+            }
+        }
+        return cur;
+    };
+    const isBlank = cur => {
+        for (let i = cur.pos; i < cur.text.length; i++) {
+            const ch = cur.text[i];
+            if (ch !== ' ' && ch !== '\t') return false;
+        }
+        return true;
+    };
+    const rest = cur => (cur.pad ? ' '.repeat(cur.pad) : '') + cur.text.slice(cur.pos);
+    const tryBlockquote = cur => {
+        const indent = leadingCols(cur);
+        if (indent >= TAB_WIDTH) return null;
+        const next = consumeCols(cur, indent);
+        if (next.text[next.pos] !== '>') return null;
+        next.pos++;
+        next.col++;
+        return consumeCols(next, 1);
+    };
+    const tryListMarker = (cur, inParagraph, siblingBullet) => {
+        const startCol = cur.col;
+        const indent = leadingCols(cur);
+        if (indent >= TAB_WIDTH) return null;
+        let next = consumeCols(cur, indent);
+        const match = /^([-+*]|\d{1,9}[.)])(?=$|[ \t])/u.exec(next.text.slice(next.pos));
+        if (!match) return null;
+        next.pos += match[0].length;
+        next.col += match[0].length;
+        const markerEndCol = next.col;
+        const wsCols = leadingCols(next);
+        const blankAfter = isBlank(next);
+        let contentIndent;
+        if (blankAfter || wsCols >= 5) {
+            if (!blankAfter) next = consumeCols(next, 1);
+            contentIndent = markerEndCol + 1 - startCol;
+        } else {
+            next = consumeCols(next, wsCols);
+            contentIndent = markerEndCol + wsCols - startCol;
+        }
+        const isOrdered = /\d/u.test(match[0][0]);
+        const bullet = isOrdered ? match[0].at(-1) : match[0][0];
+        if (inParagraph && (blankAfter || (isOrdered && !/^1[.)]$/u.test(match[0]) && bullet !== siblingBullet))) return null;
+        return { cur: next, contentIndent, bullet };
+    };
+    const matchFence = cur => {
+        if (leadingCols(cur) >= TAB_WIDTH) return null;
+        return /^(`{3,}|~{3,})(.*)$/u.exec(rest(consumeCols(cur, 3)));
+    };
+
+    const containers = [];
+    let fence = null;
+    let indented = false;
+    let lines = [];
+    function* flush() {
+        if (!lines.length) return;
+        const block = lines.join('\n');
+        lines = [];
+        const ticks = Array.from(block.matchAll(/`+/g));
+        const next = new Map();
+        const ends = [];
+        for (let i = ticks.length - 1; i >= 0; i--) {
+            const len = ticks[i][0].length;
+            ends[i] = next.get(len);
+            next.set(len, i);
+        }
+        let from = 0;
+        for (let i = 0; i < ticks.length; i++) {
+            if (ends[i] === undefined) continue;
+            yield block.slice(from, ticks[i].index);
+            i = ends[i];
+            from = ticks[i].index + ticks[i][0].length;
+        }
+        yield block.slice(from);
+    }
+
+    for (const line of text.split(/\r?\n/)) {
+        let cur = { text: line, pos: 0, col: 0, pad: 0 };
+        let matched = 0;
+        for (const container of containers) {
+            if (container.type === 'blockquote') {
+                const next = tryBlockquote(cur);
+                if (!next) break;
+                cur = next;
+                matched++;
+            } else if (isBlank(cur)) {
+                matched++;
+            } else if (leadingCols(cur) >= container.indent) {
+                cur = consumeCols(cur, container.indent);
+                matched++;
+            } else {
+                break;
+            }
+        }
+
+        if (fence) {
+            if (matched === containers.length) {
+                const marker = matchFence(cur);
+                if (marker && marker[1][0] === fence.char && marker[1].length >= fence.len && !marker[2].trim()) {
+                    fence = null;
+                }
+                continue;
+            }
+            fence = null;
+            containers.length = matched;
+        }
+
+        let lazyParagraph = false;
+        let siblingBullet = null;
+        if (matched < containers.length) {
+            if (indented) {
+                if (isBlank(cur)) continue;
+                indented = false;
+                yield* flush();
+                containers.length = matched;
+            } else {
+                const popped = containers[matched];
+                if (popped?.type === 'list') siblingBullet = popped.bullet;
+                lazyParagraph = lines.length > 0 && !isBlank(cur);
+                yield* flush();
+                containers.length = matched;
+            }
+        }
+
+        if (indented) {
+            if (isBlank(cur) || leadingCols(cur) >= TAB_WIDTH) continue;
+            indented = false;
+        }
+
+        while (cur) {
+            if (isBlank(cur)) {
+                yield* flush();
+                cur = null;
+                break;
+            }
+            const bq = tryBlockquote(cur);
+            if (bq) {
+                yield* flush();
+                containers.push({ type: 'blockquote' });
+                cur = bq;
+                lazyParagraph = false;
+                siblingBullet = null;
+                continue;
+            }
+            const marker = matchFence(cur);
+            if (marker && (marker[1][0] === '~' || !marker[2].includes('`'))) {
+                yield* flush();
+                fence = { char: marker[1][0], len: marker[1].length };
+                cur = null;
+                break;
+            }
+            if (!lazyParagraph && !lines.length && leadingCols(cur) >= TAB_WIDTH) {
+                indented = true;
+                cur = null;
+                break;
+            }
+            const list = tryListMarker(cur, lazyParagraph || lines.length > 0, siblingBullet);
+            if (list) {
+                yield* flush();
+                containers.push({ type: 'list', indent: list.contentIndent, bullet: list.bullet });
+                cur = list.cur;
+                lazyParagraph = false;
+                siblingBullet = null;
+                continue;
+            }
+            break;
+        }
+        if (cur) lines.push(rest(cur));
+    }
+    yield* flush();
+}
 import {
     ensureAttachmentClientEditUid,
     getAttachmentIdentityKey,
@@ -12,8 +237,75 @@ import {
     seedAndReconcileMessageAttachments,
     toMessageAttachment,
     toComposerAttachment,
-    cloneAttachmentForCopy,
 } from './renderer/attachmentSortable.js';
+
+export function findAgentTopic(item, topicId) {
+    const topics = item?.config?.topics ?? item?.topics;
+    return item?.type === 'agent' && Array.isArray(topics) ? topics.find(topic => topic?.id === topicId) : undefined;
+}
+
+export function describeGuestAgent(agent) {
+    const config = agent?.config || {};
+    return {
+        name: config.name || agent?.name || agent?.id,
+        avatarUrl: config.avatarUrl || agent?.avatarUrl,
+        avatarColor: config.avatarCalculatedColor || config.avatarColor || agent?.avatarColor,
+    };
+}
+
+function collectGuestMentionSpeakers(text, host, eligibleIds, agents) {
+    if (!eligibleIds.size || !text?.includes('@')) return undefined;
+    const names = new Map();
+    const add = agent => {
+        const name = describeGuestAgent(agent).name?.toLowerCase();
+        if (!name || /[`\r\n]/u.test(name)) return;
+        if (names.has(name) && names.get(name) !== agent.id) names.set(name, null);
+        else names.set(name, agent.id);
+    };
+    add(host);
+    for (const agent of agents) if (agent?.type === 'agent' && agent.id && agent.id !== host.id) add(agent);
+    const candidates = [...names.keys()].sort((a, b) => b.length - a.length);
+    const speakers = new Set();
+    for (const segment of mentionTextSegments(text)) {
+        for (let at = segment.indexOf('@'); at >= 0; at = segment.indexOf('@', at + 1)) {
+            if (/[A-Za-z0-9_.+%-]/u.test(segment[at - 1] || '')) continue;
+            let escape = at;
+            while (segment[escape - 1] === '\\') escape--;
+            if ((at - escape) % 2) continue;
+            const name = candidates.find(label => segment.slice(at + 1, at + 1 + label.length).toLowerCase() === label
+                && !/^[\p{L}\p{M}\p{N}_-]/u.test(segment.slice(at + label.length + 1)));
+            // 完整名优先；只接受唯一中文后缀，如「猫娘小克」的「小克」。
+            const label = name || /^\p{Script=Han}{2,}(?![\p{L}\p{M}\p{N}_-])/u.exec(segment.slice(at + 1))?.[0];
+            if (!label) continue;
+            let id = names.get(label);
+            if (!name) {
+                const matches = candidates.filter(candidate => candidate.endsWith(label));
+                if (matches.length === 1) id = names.get(matches[0]);
+            }
+            if (id && (id === host.id || eligibleIds.has(id))) speakers.add(id);
+            at += label.length;
+        }
+    }
+    return [...speakers].some(id => eligibleIds.has(id)) ? [...speakers] : undefined;
+}
+
+// Only an explicit allowed guest changes Rust's default single-host reply.
+export function resolveGuestMentionSpeakers(text, host, allowedGuests, agents) {
+    if (!allowedGuests?.length || !text?.includes('@')) return undefined;
+    const allowed = new Set(allowedGuests);
+    allowed.delete(host.id);
+    return collectGuestMentionSpeakers(text, host, allowed, agents);
+}
+
+// Real user input can invite any uniquely named loaded agent directly.
+export function resolveDirectGuestMentionSpeakers(text, host, agents) {
+    if (!host?.id || !text?.includes('@') || !Array.isArray(agents) || !agents.length) return undefined;
+    const eligible = new Set();
+    for (const agent of agents) {
+        if (agent?.type === 'agent' && agent.id && agent.id !== host.id) eligible.add(agent.id);
+    }
+    return collectGuestMentionSpeakers(text, host, eligible, agents);
+}
 
 export const chatManager = (() => {
     // --- Private Variables ---
@@ -99,7 +391,8 @@ export const chatManager = (() => {
     }
 
     // 消息里的附件换回输入框的形状
-    const toDraftAttachment = ({ src, name, type, size, isLiveReference, _fileManagerData = {} }) => ({
+    const toDraftAttachment = ({ src, name, type, size, isLiveReference, _clientEditUid, _fileManagerData = {} }) => ({
+        ...(_clientEditUid ? { _clientEditUid } : {}),
         originalName: name, localPath: src, file: { name, type, size }, _fileManagerData,
         ...(isLiveReference ? { isLiveReference } : {}),
     });
@@ -112,9 +405,11 @@ export const chatManager = (() => {
         const files = [];
         for (const message of messages) {
             retractOptimisticSend(message?.id);
-            const draft = sentDrafts.get(message?.id);
+            const aliases = Array.isArray(message?._mergedSubmitIds) ? message._mergedSubmitIds : [];
+            const draft = aliases.length ? null : sentDrafts.get(message?.id);
+            for (const id of aliases) sentDrafts.delete(id);
             sentDrafts.delete(message?.id);
-            const text = draft ? draft.content : (typeof message?.content === 'string' ? message.content : '');
+            const text = draft ? draft.content : (typeof message?.content === 'string' ? message.content : message?.content?.text || '');
             if (text && !alreadyDisplayed?.has(message.id)) texts.push(text);
             files.push(...(draft?.attachedFiles ?? message?.attachments?.map(toDraftAttachment) ?? []));
         }
@@ -586,6 +881,7 @@ export const chatManager = (() => {
         const voiceChatBtn = document.getElementById('voiceChatBtn');
         if (window.vcpChatHeader) window.vcpChatHeader.clear('选择一个 Agent 或群组开始聊天');
         else currentChatNameH3.textContent = '选择一个 Agent 或群组开始聊天';
+        rememberReadingPosition();
         messageRenderer?.clearChat();
         const chatAgentAvatar = document.getElementById('chatAgentAvatar');
         if (chatAgentAvatar) {
@@ -638,6 +934,7 @@ export const chatManager = (() => {
             return;
         }
 
+        rememberReadingPosition();
         // Stop old media immediately, before asynchronous topic loading.
         messageRenderer?.clearChat();
 
@@ -666,13 +963,6 @@ export const chatManager = (() => {
         document.querySelectorAll('.topic-list .topic-item.active-topic-glowing').forEach(item => {
             item.classList.remove('active-topic-glowing');
         });
-
-        if (messageRenderer) {
-            messageRenderer.setCurrentSelectedItem(currentSelectedItem);
-            messageRenderer.setCurrentTopicId(null);
-            messageRenderer.setCurrentItemAvatar(itemAvatarUrl);
-            messageRenderer.setCurrentItemAvatarColor(itemFullConfig?.avatarCalculatedColor || null);
-        }
 
         if (itemType === 'group' && groupRenderer && typeof groupRenderer.handleSelectGroup === 'function') {
             await groupRenderer.handleSelectGroup(itemId, itemName, itemAvatarUrl, itemFullConfig, {
@@ -746,7 +1036,6 @@ export const chatManager = (() => {
                 }
                 if (!isSelectionCurrent()) return;
                 currentTopicIdRef.set(topicToLoadId);
-                if (messageRenderer) messageRenderer.setCurrentTopicId(topicToLoadId);
                 notifySelectionIntent();
                 await loadOwnedHistory(topicToLoadId);
                 if (itemType === 'group' && isSelectionCurrent()) {
@@ -773,7 +1062,6 @@ export const chatManager = (() => {
                         if (!isSelectionCurrent()) return;
                         if (defaultTopicResult.success) {
                             currentTopicIdRef.set(defaultTopicResult.topicId);
-                            if (messageRenderer) messageRenderer.setCurrentTopicId(defaultTopicResult.topicId);
                             notifySelectionIntent();
                             await loadOwnedHistory(defaultTopicResult.topicId);
                         } else {
@@ -788,7 +1076,6 @@ export const chatManager = (() => {
                     if (!isSelectionCurrent()) return;
                     if (defaultTopicResult.success) {
                         currentTopicIdRef.set(defaultTopicResult.topicId);
-                        if (messageRenderer) messageRenderer.setCurrentTopicId(defaultTopicResult.topicId);
                         notifySelectionIntent();
                         await loadOwnedHistory(defaultTopicResult.topicId);
                     } else {
@@ -892,9 +1179,14 @@ export const chatManager = (() => {
         try {
             currentTopicIdRef.set(topicId);
             if (messageRenderer) {
-                messageRenderer.setCurrentTopicId(topicId);
+                rememberReadingPosition();
                 // Navigation intent ends the old media lease before any IPC await.
-                messageRenderer.clearChat();
+                // 「切话题直接显示」：旧话题留在画面上（媒体已停），新历史首批挂上的那一帧再整体换掉。
+                if (topicSwitchSetting('topicSwitchInstant') && messageRenderer.markHistoryStale?.()) {
+                    currentChatHistoryRef.set([]);
+                } else {
+                    messageRenderer.clearChat();
+                }
             }
             notifySelectionIntent();
             attach = historyAttach;
@@ -1002,7 +1294,6 @@ export const chatManager = (() => {
             }
             notifySelectionCommitted();
             if (messageRenderer) {
-                messageRenderer.setCurrentTopicId(null);
                 messageRenderer.clearChat();
                 messageRenderer.renderMessage({ role: 'system', content: deletionContext?.archived
                     ? '没有活跃话题。可新建话题，或从话题库恢复。'
@@ -1043,6 +1334,84 @@ export const chatManager = (() => {
         return nextTopics;
     }
 
+    const topicSwitchSetting = key => globalSettingsRef?.get?.()?.[key] === true;
+
+    // 「回到上次离开的位置」。mountedReadingOwner 是当前画面上的话题；历史还没挂上就切走时，保留它原来记的位置。
+    let readingPositions = null;
+    let mountedReadingOwner = null;
+    function rememberReadingPosition() {
+        captureReadingPosition();
+        mountedReadingOwner = null;
+    }
+
+    function captureReadingPosition() {
+        const owner = mountedReadingOwner;
+        if (!owner || owner.resuming || !readingPositions) return;
+        const root = elements.chatMessagesDiv;
+        const port = root?.closest?.('.chat-messages-container');
+        if (!port?.clientHeight) return;
+        // 停在底部：下次照常落底。
+        if (port.scrollHeight - port.clientHeight - port.scrollTop <= 120) {
+            readingPositions.save(owner.key, null);
+            return;
+        }
+        const top = port.getBoundingClientRect().top;
+        const rows = [...root.querySelectorAll(':scope > .message-item[data-message-id]')];
+        const first = rows.find(row => row.getBoundingClientRect().bottom > top);
+        if (!first) return;
+        // 多记半屏：回来时首批画到这一条就能铺满视口，更新的消息随后接在下面。
+        const reach = top + port.clientHeight * 1.5;
+        const last = rows.find(row => row.getBoundingClientRect().bottom > reach) || rows.at(-1);
+        readingPositions.save(owner.key, {
+            id: first.dataset.messageId,
+            lastId: last.dataset.messageId,
+            offset: first.getBoundingClientRect().top - top,
+        });
+    }
+
+    function resumeReadingPosition(anchor) {
+        const root = elements.chatMessagesDiv;
+        const port = root?.closest?.('.chat-messages-container');
+        if (!port?.clientHeight || !uiHelper?.releaseChatScrollFollow) return false;
+        const row = [...root.querySelectorAll(':scope > .message-item[data-message-id]')]
+            .find(node => node.dataset.messageId === anchor.id);
+        if (!row) return false;
+        uiHelper.releaseChatScrollFollow();
+        port.scrollTop += row.getBoundingClientRect().top - port.getBoundingClientRect().top - anchor.offset;
+        return true;
+    }
+
+    function replaceSelectedAgentTopicGuests(agentId, targetTopicId, allowedGuests, fallbackHost = null) {
+        const snapshot = currentSelectedItemRef?.get?.();
+        const isCurrentSelected = Boolean(snapshot && snapshot.type === 'agent' && snapshot.id === agentId);
+        const loadedItem = !isCurrentSelected
+            ? itemListManager?.getLoadedItems?.()?.find?.(item => item?.type === 'agent' && item.id === agentId) || null
+            : null;
+        const sourceItem = isCurrentSelected ? snapshot : (loadedItem || fallbackHost);
+        if (!sourceItem || sourceItem.type !== 'agent' || sourceItem.id !== agentId) return null;
+        const baseConfig = sourceItem.config && typeof sourceItem.config === 'object' ? sourceItem.config : null;
+        const existingTopics = Array.isArray(baseConfig?.topics)
+            ? baseConfig.topics
+            : (Array.isArray(sourceItem.topics) ? sourceItem.topics : null);
+        if (!Array.isArray(existingTopics)) return null;
+        let changed = false;
+        const nextTopics = existingTopics.map(entry => {
+            if (String(entry?.id) !== String(targetTopicId)) return entry;
+            changed = true;
+            return { ...entry, allowedGuests };
+        });
+        if (!changed) return null;
+        if (isCurrentSelected) {
+            const nextSelected = baseConfig
+                ? { ...snapshot, config: { ...baseConfig, topics: nextTopics } }
+                : { ...snapshot, topics: nextTopics };
+            currentSelectedItemRef.set(nextSelected);
+            chatContext?.setSelectedItem(nextSelected);
+        }
+        itemListManager?.updateLoadedItemConfig?.(agentId, 'agent', { topics: nextTopics });
+        return nextTopics;
+    }
+
     async function loadChatHistory(itemId, itemType, topicId, ownershipGuard = null, historyReady = null) {
         const loadToken = ++activeHistoryLoadToken;
         const attach = historyAttach;
@@ -1062,7 +1431,8 @@ export const chatManager = (() => {
 
         suspendAssistantListenerForTopicLoad(topicId);
 
-        if (messageRenderer) messageRenderer.clearChat();
+        // 旧话题留着等替换时（见 selectTopic）不在这里清。
+        if (messageRenderer && !messageRenderer.isHistoryStale?.()) messageRenderer.clearChat();
         currentChatHistoryRef.set([]);
         notifySendStateChanged();
 
@@ -1073,7 +1443,6 @@ export const chatManager = (() => {
             item.classList.toggle('active-topic-glowing', isCurrent);
         });
 
-        if (messageRenderer) messageRenderer.setCurrentTopicId(topicId);
         if (abortIfStale()) return;
 
         if (!itemId) {
@@ -1091,7 +1460,7 @@ export const chatManager = (() => {
         }
 
         let loadingBubbleTimer = null;
-        if (messageRenderer) {
+        if (messageRenderer && !messageRenderer.isHistoryStale?.()) {
             loadingBubbleTimer = setTimeout(() => {
                 loadingBubbleTimer = null;
                 if (!isLoadStillActive()) return;
@@ -1196,12 +1565,21 @@ export const chatManager = (() => {
             }
         }
 
+        const hasHistory = Array.isArray(historyForProjection) && historyForProjection.length > 0;
+        if (!hasHistory && messageRenderer?.isHistoryStale?.()) messageRenderer.clearChat();
         if (historyResult && historyResult.error) {
             if (messageRenderer) messageRenderer.renderMessage({ role: 'system', notice: 'error', content: `加载话题 "${topicId}" 的聊天记录失败: ${historyResult.error}`, timestamp: Date.now() });
-        } else if (Array.isArray(historyForProjection) && historyForProjection.length > 0) {
+        } else if (hasHistory) {
             currentChatHistoryRef.set(historyForProjection);
             notifySendStateChanged();
             if (messageRenderer) {
+                // 「回到上次离开的位置」：记下的消息仍在、且没有进行中的回复时，首批只画上次那一屏并直接定位；离开后的新消息接在下方。
+                const readingKey = JSON.stringify([itemType, itemId, topicId]);
+                const resumeEnabled = topicSwitchSetting('topicResumeReading');
+                if (resumeEnabled) readingPositions ??= createReadingPositionStore(elements.chatMessagesDiv, captureReadingPosition);
+                const saved = resumeEnabled ? readingPositions.get(readingKey) : null;
+                const anchor = saved && !activeStreamSnapshots.length
+                    && historyForProjection.some(message => message.id === saved.id) ? saved : null;
                 // 使用优化的分批渲染策略
                 const renderOptions = {
                     initialBatch: 5,    // 首先显示最新的5条消息
@@ -1209,11 +1587,18 @@ export const chatManager = (() => {
                     batchDelay: 80,     // 批次间延迟 80ms，平衡性能和用户体验
                     // 最新一批已在画面上：进行中的回复可以接在它后面，不必等更早的历史全部渲染完。
                     onFirstBatchMounted: () => { if (isLoadStillActive()) attach.open(); },
+                    replaceExisting: messageRenderer.isHistoryStale?.() === true,
+                    anchorRange: anchor ? [anchor.id, anchor.lastId] : null,
+                    onFirstMount: resumeEnabled ? () => {
+                        if (isLoadStillActive()) mountedReadingOwner = { key: readingKey, resuming: Boolean(anchor) };
+                    } : null,
+                    resumeReading: anchor ? () => isLoadStillActive() && resumeReadingPosition(anchor) : null,
                 };
 
                 console.log(`[ChatManager] 开始加载话题历史，共 ${historyForProjection.length} 条消息`);
                 await (chatDomRenderer || messageRenderer).renderHistory(historyForProjection, renderOptions);
                 if (abortIfStale()) return;
+                if (mountedReadingOwner?.key === readingKey) mountedReadingOwner.resuming = false;
                 console.log(`[ChatManager] 话题历史加载完成`);
             }
 
@@ -1380,22 +1765,6 @@ export const chatManager = (() => {
         return { locked: false, reason: '' };
     }
 
-    function resolveTargetAttachmentSlot(list, targetAtt, attachmentIndex, explicitUid = null) {
-        if (!Array.isArray(list) || list.length === 0 || !targetAtt) return -1;
-        const uid = explicitUid || getAttachmentIdentityKey(targetAtt);
-        if (uid) {
-            const byUid = list.findIndex(att => getAttachmentIdentityKey(att) === uid);
-            if (byUid >= 0) return byUid;
-        }
-        const fallbackKeyOf = att => att?.src || att?.internalPath || att?.path || att?.id || att?.name || '';
-        const targetKey = fallbackKeyOf(targetAtt);
-        if (Number.isInteger(attachmentIndex) && attachmentIndex >= 0 && attachmentIndex < list.length) {
-            if (!targetKey || fallbackKeyOf(list[attachmentIndex]) === targetKey) {
-                return attachmentIndex;
-            }
-        }
-        return targetKey ? list.findIndex(att => fallbackKeyOf(att) === targetKey) : -1;
-    }
 
     function buildNormalizedMessageAttachment(existingAttachment, updatedFileData) {
         const prev = existingAttachment && typeof existingAttachment === 'object' ? existingAttachment : {};
@@ -1871,17 +2240,10 @@ export const chatManager = (() => {
             }
         }
 
-        const preparedIncoming = mode === 'copy'
-            ? cloneAttachmentForCopy(attachment, { targetShape: 'message', preserveHidden: false })
-            : toMessageAttachment(attachment, { preserveUid: true, preserveHidden: true });
-        if (!preparedIncoming) {
-            return { success: false, error: '无法解析待转移的附件数据' };
-        }
 
         inFlightAttachmentMutationsByMessage.set(sourceMessageId, (inFlightAttachmentMutationsByMessage.get(sourceMessageId) || 0) + 1);
         inFlightAttachmentMutationsByMessage.set(targetMessageId, (inFlightAttachmentMutationsByMessage.get(targetMessageId) || 0) + 1);
         try {
-            let sourceChanged = false;
             let targetChanged = false;
             const commit = await runHistoryMutationWithConflictRetry({
                 itemId: currentSelectedItem.id,
@@ -1889,42 +2251,12 @@ export const chatManager = (() => {
                 topicId: currentTopicId,
                 category: 'message-attachments-transfer',
             }, (latest) => {
-                sourceChanged = false;
-                targetChanged = false;
-                const hasSource = latest.some(m => m?.id === sourceMessageId);
-                const targetEntry = latest.find(m => m?.id === targetMessageId);
-                if (!targetEntry || targetEntry.role !== 'user' || isContextCheckpoint(targetEntry)) return latest;
-                if (mode === 'move' && !hasSource) return latest;
-
-                let removedSourceAtt = null;
-                const afterRemove = mode === 'move'
-                    ? latest.map((msg) => {
-                        if (msg?.id !== sourceMessageId || !Array.isArray(msg.attachments)) return msg;
-                        const slot = resolveTargetAttachmentSlot(msg.attachments, attachment, sourceIndex, sourceUid);
-                        if (slot < 0) return msg;
-                        const nextAtts = [...msg.attachments];
-                        [removedSourceAtt] = nextAtts.splice(slot, 1);
-                        sourceChanged = true;
-                        return { ...msg, attachments: nextAtts };
-                    })
-                    : latest;
-
-                if (mode === 'move' && !sourceChanged) return latest;
-
-                const finalIncoming = (mode === 'move' && removedSourceAtt)
-                    ? toMessageAttachment(removedSourceAtt, { preserveUid: true, preserveHidden: true })
-                    : preparedIncoming;
-
-                return afterRemove.map((msg) => {
-                    if (msg?.id !== targetMessageId) return msg;
-                    const existing = Array.isArray(msg.attachments) ? [...msg.attachments] : [];
-                    const clamped = Number.isInteger(insertIndex)
-                        ? Math.max(0, Math.min(existing.length, insertIndex))
-                        : existing.length;
-                    existing.splice(clamped, 0, finalIncoming);
-                    targetChanged = true;
-                    return { ...msg, attachments: existing };
+                const next = transferMessageAttachment(latest, {
+                    sourceMessageId, targetMessageId, sourceIndex, sourceUid, attachment, insertIndex,
+                    mode,
                 });
+                targetChanged = next !== latest;
+                return next;
             });
 
             if (disposed || currentSelectedItemRef.get()?.id !== currentSelectedItem.id
@@ -2280,6 +2612,8 @@ export const chatManager = (() => {
         const earlier = unconfirmedSubmits().take(coreTopic, userMessage);
         if (earlier) userMessage.id = earlier.id;
         const historyBeforeSend = currentChatHistoryRef.get();
+        const directAgents = !request && content.includes('@') ? (itemListManager?.getLoadedItems?.() ?? []) : [];
+        const directSpeakers = directAgents.length ? resolveDirectGuestMentionSpeakers(content, currentSelectedItem, directAgents) : undefined;
         // 主输入框发送且话题空闲时先出气泡、清空输入框；回复进行中的仍走暂挂队列。
         let sentOptimistically = false;
         let local = null;
@@ -2310,7 +2644,10 @@ export const chatManager = (() => {
                     // 渲染完成前已撤回或已切走话题
                     if (!isSendContextCurrent() || !currentChatHistoryRef.get().some(message => message.id === userMessage.id)) item?.remove?.();
                 }).catch(error => console.error('[ChatManager] Failed to render outgoing message:', error));
-                local = preview?.begin(userMessage);
+                const first = directSpeakers?.[0];
+                const guest = first && first !== currentSelectedItem.id
+                    ? directAgents.find(a => a?.type === 'agent' && a.id === first) : null;
+                local = preview?.begin(userMessage, guest ? { ...describeGuestAgent(guest), agentId: first } : null);
             }
         }
         // 只串行提交，后一次点击的排队行不等前一次回执。
@@ -2367,10 +2704,33 @@ export const chatManager = (() => {
 
         try {
             // 交给聊天核心：入场、排队、请求与保存都由它负责，这里只等它确认收下。
+            const host = isSendContextCurrent() ? currentSelectedItemRef.get() : currentSelectedItem;
+            const rawAllowed = findAgentTopic(host, sendContext.topicId)?.allowedGuests;
+            const existingAllowed = Array.isArray(rawAllowed) ? rawAllowed : [];
+            const speakers = !request ? directSpeakers : (existingAllowed.length && content.includes('@')
+                ? resolveGuestMentionSpeakers(content, host, existingAllowed, itemListManager?.getLoadedItems?.() ?? [])
+                : undefined);
+            // 仅真实用户输入（!request）允许直通扩展当前话题 allowedGuests，阻断气泡快捷回复等注入路径。
+            if (!request && speakers?.length && host?.id) {
+                const existingSet = new Set(existingAllowed);
+                const newGuestIds = speakers.filter(id => id !== host.id && !existingSet.has(id));
+                if (newGuestIds.length > 0) {
+                    if (typeof electronAPI?.updateAgentTopicGuests !== 'function') {
+                        throw new Error('未能更新访客准入名单：接口不可用');
+                    }
+                    const mergedGuests = [...new Set([...existingAllowed, ...newGuestIds])].filter(id => id !== host.id);
+                    const updated = await electronAPI.updateAgentTopicGuests(host.id, sendContext.topicId, mergedGuests);
+                    if (!updated?.success || !Array.isArray(updated.allowedGuests)) {
+                        throw new Error(updated?.error || '未能更新访客准入名单');
+                    }
+                    replaceSelectedAgentTopicGuests(host.id, sendContext.topicId, updated.allowedGuests, host);
+                }
+            }
             const accepted = await electronAPI.chatCoreCommand('submit', {
                 topic: coreTopic,
                 message: userMessage,
                 trigger: 'reply',
+                ...(speakers ? { speakers } : {}),
                 ...(earlier ? { receipt: earlier.receipt } : {}),
                 ...(requestOptions && typeof requestOptions === 'object' ? { options: requestOptions } : {}),
             });
@@ -2379,7 +2739,11 @@ export const chatManager = (() => {
                 throw new Error(accepted?.error || accepted?.code || '消息暂挂失败');
             }
             preview?.submitted(local, accepted);
-            if (!request && !sentOptimistically) rememberSentDraft(userMessage.id, { content: rawInputSnapshot, attachedFiles: [...attachedFiles] });
+            if (accepted.messageId && accepted.messageId !== userMessage.id) {
+                retractOptimisticSend(userMessage.id);
+                sentDrafts.delete(userMessage.id);
+                sentDrafts.delete(accepted.messageId);
+            } else if (!request && !sentOptimistically) rememberSentDraft(userMessage.id, { content: rawInputSnapshot, attachedFiles: [...attachedFiles] });
             if (!request && !sentOptimistically && isSendContextCurrent() && messageInput.value === rawInputSnapshot
                 && attachedFilesRef.get() === attachedFiles) {
                 attachedFilesRef.set([]);
@@ -2462,7 +2826,7 @@ export const chatManager = (() => {
         notifySelectionIntent();
         notifySendStateChanged();
         if (messageRenderer) {
-            messageRenderer.setCurrentTopicId(null);
+            rememberReadingPosition();
             messageRenderer.clearChat();
         }
         setNextUiEmptyStateActive(true, 'empty-topic');
@@ -2487,7 +2851,6 @@ export const chatManager = (() => {
                 ++activeHistoryLoadToken;
                 currentTopicIdRef.set(result.topicId);
                 currentChatHistoryRef.set([]);
-                messageRenderer?.setCurrentTopicId(result.topicId);
                 keepTypedText(notifySelectionIntent);
                 finishCreation(true);
                 await _saveLastOpenState();

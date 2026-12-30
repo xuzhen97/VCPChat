@@ -322,6 +322,7 @@ mod tests {
                 rules_user: None,
                 rules_official: None,
                 songlist: None,
+                guest: None,
             };
             let (actual, expected) = (estimate(&inputs), expected(case.get("expected").unwrap()));
             if actual != expected {

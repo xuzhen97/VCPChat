@@ -57,11 +57,20 @@ function parseOptions(args, language) {
     const setup = args.setup === undefined ? undefined : String(args.setup);
     if (setup !== undefined && args.args !== undefined) throw new Error('setup and args are mutually exclusive');
     if (language !== 'python' && args.kwargs !== undefined) throw new Error('kwargs is only supported for Python');
-    const timeoutMs = args.timeoutms === undefined ? (language === 'rust' ? 100000 : 5000) : Number(args.timeoutms);
-    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 110000) {
-        throw new Error('timeoutMs must be an integer in 1..110000 (tool transport deadline is 120s)');
+    const maxTimeoutMs = runner.MAX_PROCESS_TIMEOUT_MS || 1_800_000;
+    const rawTimeout = args.timeoutms === undefined ? maxTimeoutMs : Number(args.timeoutms);
+    if (!Number.isSafeInteger(rawTimeout) || rawTimeout < 1) {
+        throw new Error('timeoutMs must be a positive integer');
     }
-    return { args: positional, kwargs, ...(setup !== undefined ? { setup } : {}), timeoutMs };
+    const timeoutClamped = rawTimeout > maxTimeoutMs;
+    const timeoutMs = timeoutClamped ? maxTimeoutMs : rawTimeout;
+    return {
+        args: positional,
+        kwargs,
+        ...(setup !== undefined ? { setup } : {}),
+        timeoutMs,
+        ...(timeoutClamped ? { requestedTimeoutMs: rawTimeout, timeoutClamped: true } : {}),
+    };
 }
 
 function languageOf(file) {
@@ -69,12 +78,13 @@ function languageOf(file) {
     if (['.js', '.mjs', '.cjs'].includes(ext)) return 'javascript';
     if (ext === '.py') return 'python';
     if (ext === '.rs') return 'rust';
+    if (ext === '.lean') return 'lean';
     return null;
 }
 
-async function evaluate({ root, file, symbol, sourceHash, args, signal }) {
+async function evaluate({ root, file, symbol, symbolInfo, sourceHash, args, signal }) {
     const language = languageOf(file);
-    if (!language) return { status: 'unsupported', error: { message: 'Supported: JS/CJS/ESM, Python, Rust existing tests. TS requires a future explicit loader.' } };
+    if (!language) return { status: 'unsupported', error: { message: 'Supported: JS/CJS/ESM, Python, Rust existing tests, Lean 4 theorems/defs. TS requires a future explicit loader.' } };
     let options;
     let config;
     try {
@@ -83,12 +93,21 @@ async function evaluate({ root, file, symbol, sourceHash, args, signal }) {
     } catch (error) {
         return { status: 'invalid_arguments', error: { message: error.message } };
     }
-    const base = { language, symbol, sourceHash, timeoutMs: options.timeoutMs };
+    const base = {
+        language,
+        symbol,
+        sourceHash,
+        timeoutMs: options.timeoutMs,
+        ...(options.timeoutClamped ? { requestedTimeoutMs: options.requestedTimeoutMs, timeoutClamped: true } : {}),
+    };
     if (signal?.aborted) {
         return { ...base, durationMs: 0, status: 'cancelled', aborted: true, error: { message: 'Evaluation cancelled before start' } };
     }
     if (language === 'rust') {
         return { ...base, ...await require('./evalRust').evaluate({ root, file, symbol, sourceHash, args, options, config, signal }) };
+    }
+    if (language === 'lean') {
+        return { ...base, ...await require('./evalLean').evaluate({ root, file, symbol, symbolInfo, sourceHash, args, options, signal }) };
     }
     let temp;
     try {
@@ -158,4 +177,9 @@ function render(result, rel) {
     return lines.join('\n');
 }
 
-module.exports = { evaluate, render, languageOf, parseOptions, planRuntime, cleanup: runner.cleanup };
+async function cleanup() {
+    await runner.cleanup();
+    try { await require('./leanBridge').cleanup(); } catch { /* optional */ }
+}
+
+module.exports = { evaluate, render, languageOf, parseOptions, planRuntime, cleanup };

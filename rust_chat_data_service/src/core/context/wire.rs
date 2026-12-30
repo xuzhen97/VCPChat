@@ -28,8 +28,10 @@ pub struct Plan {
     pub request: Request,
     /// 接续之前先压缩上下文（在工具返回处因预算中止的任务）。
     pub compress: bool,
-    /// 群聊：这一次请哪位成员说。给了就按群聊的规则组装（`context::group`），不核对预算、不压缩。
+    /// 群聊成员或单聊受邀访客的标识。
     pub speaker: Option<String>,
+    /// `speaker` 为单聊主场受邀访客时为 true；群聊成员为 false。
+    pub guest: bool,
     pub instruction: Option<String>,
 }
 
@@ -220,7 +222,7 @@ impl Wire {
         Ok(())
     }
 
-    fn runtime(&self, request: &Request) -> Runtime {
+    fn runtime(&self, request: &Request, guest: bool) -> Runtime {
         let pushed = self.pushed.lock();
         let state = pushed.state.as_ref();
         let keyed = |field: &str, key: &str| match state.and_then(|state| state.get(field)) {
@@ -234,7 +236,7 @@ impl Wire {
             });
             Some(AppendRule { text: str_of(item.get("text"))?.to_vec(), unless })
         };
-        let append = keyed("systemAppend", &request.owner_id);
+        let append = (!guest).then(|| keyed("systemAppend", &request.owner_id)).flatten();
         let offsets = pushed.offsets.clone();
         Runtime {
             // 主进程还没推过（没有任何窗口与主进程连着）时用核心自己的数据目录：两边是同一个位置。
@@ -252,17 +254,20 @@ impl Wire {
     /// 走一步。读文件与组装都是同步的，调用方放在阻塞线程上。
     pub fn step(&self, pending: &Pending) -> Step {
         let plan = &pending.plan;
-        if let Some(speaker) = &plan.speaker {
+        if let Some(speaker) = plan.speaker.as_ref().filter(|_| !plan.guest) {
             return self.group_step(pending, speaker);
         }
-        let inputs = match inputs::load(&self.app_data, plan.request.clone()) {
+        let mut inputs = match inputs::load(&self.app_data, plan.request.clone()) {
             Ok(inputs) => inputs,
             Err(failure) => return fail(failure),
         };
         if let Err(failure) = validate(&inputs) {
             return fail(failure);
         }
-        let runtime = self.runtime(&plan.request);
+        if let Some(speaker) = &plan.speaker {
+            if let Err(error) = inputs::use_guest(&self.app_data, &mut inputs, speaker) { return fail(error); }
+        }
+        let runtime = self.runtime(&plan.request, plan.guest);
         match fit(&inputs, &runtime, pending) {
             Ok(Fit::Fits) => {}
             Ok(Fit::Missing(needs)) => return self.ask(pending, needs),
@@ -271,20 +276,45 @@ impl Wire {
         }
         match build(&inputs, &runtime, &pending.materials) {
             Ok(built) => {
-                let estimate = estimate(&inputs);
+                let estimate = (!plan.guest).then(|| estimate(&inputs));
                 let body = String::from_utf8(built.body).ok().and_then(|body| RawValue::from_string(body).ok());
                 let Some(body) = body else { return Step::Fail("请求体序列化失败".into()) };
                 Step::Send(Ready {
                     body,
                     transport: built.transport,
                     name: built.name,
-                    prefix_estimate: Some(estimate.prefix_estimate),
-                    budget: estimate.budget.map(|budget| (budget.base, budget.limit)),
-                    author: None,
+                    prefix_estimate: estimate.as_ref().map(|e| e.prefix_estimate),
+                    budget: estimate.and_then(|e| e.budget).map(|budget| (budget.base, budget.limit)),
+                    author: inputs.guest.as_ref().map(|guest| self.guest_author(&inputs, &guest.agent_id)),
                 })
             }
             Err(Failure::Missing(needs)) => self.ask(pending, needs),
             Err(failure) => fail(failure),
+        }
+    }
+
+    fn guest_author(&self, inputs: &Inputs, speaker: &str) -> Author {
+        let agents_root = {
+            let pushed = self.pushed.lock();
+            str_of(pushed.state.as_ref().and_then(|state| state.get("agentsRoot")))
+                .map_or_else(|| u(&plain_path(&self.app_data.join("Agents"))), <[u16]>::to_vec)
+        };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |since| since.as_millis() as f64);
+        let avatar_url = inputs.guest.as_ref().and_then(|guest| guest.avatar.as_ref()).and_then(|(file, modified)| {
+            let path = group::join(&agents_root, &[speaker, file]);
+            Some(format!("{}?v={}", group::file_url(&path)?, modified.unwrap_or(now).round()))
+        });
+        let model = str_of(inputs.speaker_config().get("model"))
+            .map(crate::core::reply::js::trim)
+            .filter(|model| !model.is_empty())
+            .map(String::from_utf16_lossy)
+            .unwrap_or_else(|| "gemini-pro".to_owned());
+        Author {
+            agent_id: speaker.to_owned(),
+            avatar_url,
+            avatar_color: str_of(inputs.speaker_config().get("avatarCalculatedColor")).map(String::from_utf16_lossy),
+            model: Some(model),
+            model_source: Some("agent".to_owned()),
         }
     }
 
@@ -516,6 +546,7 @@ mod tests {
             },
             compress: false,
             speaker: None,
+            guest: false,
             instruction: None,
         };
         let mut pending = Pending::new(plan);

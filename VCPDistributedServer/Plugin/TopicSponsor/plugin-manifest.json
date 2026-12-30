@@ -437,6 +437,38 @@
           }
         },
         "shortDescription": "核验指定话题是否由给定的调用者名称创建"
+      },
+      {
+        "command": "InviteGuest",
+        "commandIdentifier": "InviteGuest",
+        "description": "邀请一位助手来自己当前正在发言的单聊话题。传助手名 name 和自己当前的 topic_id；流式期间自动排队，轮到对方才读取该话题上下文。",
+        "invocation": {
+          "routeKey": "command",
+          "command": "InviteGuest",
+          "injectCommand": true
+        },
+        "parameters": {
+          "type": "object",
+          "required": [
+            "name",
+            "topic_id"
+          ],
+          "properties": {
+            "name": {
+              "type": "string",
+              "description": "受邀助手名称、唯一简称或 ID"
+            },
+            "topic_id": {
+              "type": "string",
+              "description": "自己当前发言所在的话题 ID"
+            },
+            "prompt": {
+              "type": "string",
+              "description": "可选发言要求，最多 2000 字符"
+            }
+          }
+        },
+        "shortDescription": "邀请助手来当前单聊话题发言"
       }
     ]
   },

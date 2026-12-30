@@ -1,7 +1,7 @@
 import { createLiveCalls } from './liveFcCards.js';
 import { frameBudget, createPreviewQueue } from './streamBudget.js';
-import { createHostedToolCallCard, renderHostedAssistantSegments } from './hostedToolCallRendering.js';
-import { appendAssistantSegmentText } from '../chat/hostedToolHistory.js';
+import { createHostedToolCallCard, prepareHostedAssistantSegments, renderHostedAssistantSegments } from './hostedToolCallRendering.js';
+import { appendAssistantSegmentText, mayBecomeReceipt } from '../chat/hostedToolHistory.js';
 import { collectToolBatchRanges } from './toolBatchRegions.js';
 import { createStreamIslandGate } from './streamIslandGate.js';
 import { findExplicitStablePrefix, createStableBoundaryState } from './streamStableBoundary.js';
@@ -1174,6 +1174,8 @@ function renderStreamFrame(messageId) {
         }
         if (toolsChanged) refs.presentStreamTools?.(messageRoot);
         if (!activeTail) return true;
+        // 还可能封成回执的尾段不当正文画：工具结果不会先整块展开，再在封口时收进工具卡。
+        if (mayBecomeReceipt(segmentState.hostedSegments, segmentState.hostedSealedCount)) return true;
         contentDiv = activeTail;
         if (segmentState.activeHostedTail !== activeTail) {
             segmentState.activeHostedTail = activeTail;
@@ -1371,6 +1373,7 @@ function renderStreamFrame(messageId) {
     });
     const rawHtml = patched ? null : prepareChatMediaHtml(parsed, ownerDocument());
 
+    const quietEnter = segmentState.quietEnter === true;
     if (!patched && refs.morphdom) {
         try {
             refs.morphdom(tailRoot, `<div>${rawHtml}</div>`, {
@@ -1497,7 +1500,7 @@ function renderStreamFrame(messageId) {
                         ? Math.min(2000, Math.max(100, rawDuration))
                         : 500;
 
-                    if (animationPreset !== 'none') {
+                    if (animationPreset !== 'none' && !quietEnter) {
                         node.classList.add('vcp-stream-element-fade-in');
 
                         // 清理时间跟随设置时长，额外保留一帧级缓冲供 morphdom 继承动态类。
@@ -1670,7 +1673,7 @@ function renderChunkDirectlyToDOM(messageId, textToAppend) {
 function conversationIdentityMatches(context, identity = {}) {
     if (!context || !identity) return false;
     const itemType = context.isGroupMessage ? 'group' : 'agent';
-    const itemId = context.isGroupMessage ? context.groupId : context.agentId;
+    const itemId = context.groupId || context.hostAgentId || context.agentId;
     return itemType === identity.itemType
         && itemId === identity.itemId
         && context.topicId === identity.topicId;
@@ -1703,9 +1706,13 @@ async function startStreamingMessage(message, passedMessageItem = null) {
         return cached?.messageItem || null;
     }
 
-    // Store the context for this message - ensure proper context structure
+    // A guest's bubble identifies its speaker; the stream remains in the host conversation.
+    const hostAgentId = message.hostAgentId || message.context?.hostAgentId;
+    const guest = message.isGuestMessage === true || message.context?.isGuestMessage === true;
     const context = {
-        agentId: message.agentId || message.context?.agentId || (message.isGroupMessage ? undefined : refs.currentSelectedItemRef.get()?.id),
+        agentId: hostAgentId || message.agentId || message.context?.agentId || (message.isGroupMessage ? undefined : refs.currentSelectedItemRef.get()?.id),
+        ...(guest ? { hostAgentId, speakerAgentId: message.speakerAgentId || message.context?.speakerAgentId || message.agentId,
+            isGuestMessage: true } : null),
         groupId: message.groupId || message.context?.groupId || (message.isGroupMessage ? refs.currentSelectedItemRef.get()?.id : undefined),
         topicId: message.topicId || message.context?.topicId || refs.currentTopicIdRef.get(),
         isGroupMessage: message.isGroupMessage || message.context?.isGroupMessage || false,
@@ -1722,15 +1729,17 @@ async function startStreamingMessage(message, passedMessageItem = null) {
     }
 
     messageContextMap.set(messageId, context);
-    streamMessageModels.set(messageId, {
+    const projectedMessage = {
         ...message,
         id: messageId,
-        agentId: context.agentId,
+        agentId: guest ? context.speakerAgentId || message.agentId : context.agentId,
+        ...(guest ? { hostAgentId, speakerAgentId: context.speakerAgentId, isGuestMessage: true } : null),
         groupId: context.groupId,
         topicId: context.topicId,
         isGroupMessage: context.isGroupMessage,
         streamOperationId,
-    });
+    };
+    streamMessageModels.set(messageId, projectedMessage);
 
     // 🟢 关键修复：如果消息已经初始化过，不要重新设为 pending，避免阻塞后续 chunk
     if (!currentStatus || currentStatus === 'finalized') {
@@ -1766,7 +1775,7 @@ async function startStreamingMessage(message, passedMessageItem = null) {
         messageItem = passedMessageItem || chatMessagesDiv.querySelector(`.message-item[data-message-id="${message.id}"]`);
         if (!messageItem) {
             const placeholderMessage = {
-                ...message,
+                ...(guest ? projectedMessage : message),
                 content: message.content || '思考中', // Show thinking text initially
                 isThinking: true, // Mark as thinking
                 timestamp: message.timestamp || Date.now(),
@@ -1991,6 +2000,21 @@ function shouldBypassSmoothQueue(messageId, textToAppend, accumulatedText) {
  * 必须连同前文一起推进 visibleTextLength，否则可见前缀会跳过前文、破坏文本顺序。
  * 实际场景中工具执行存在等待间隙，前文队列此时通常已排空。
  */
+/**
+ * 视图重新订阅后，核心第一帧带来这条回复已生成的全部正文：在气泡出现的同一帧画到位并保持落底，
+ * 不留到下一帧再从“思考中”长出来；这些文字此前已经显示过，不再播入场动画。
+ */
+function catchUpStreamFrame(messageId) {
+    if (disposed || !activeStreamingMessages.has(messageId)
+        || messageInitializationStatus.get(messageId) !== 'ready') return;
+    const segmentState = getOrCreateStreamSegmentState(messageId);
+    if (!segmentState.queuedChars && !pendingDirectRenderMessages.has(messageId)) return;
+    flushSmoothQueueForBurst(messageId);
+    segmentState.quietEnter = true;
+    processAndRenderSmoothChunk(messageId);
+    segmentState.quietEnter = false;
+}
+
 function flushSmoothQueueForBurst(messageId) {
     const segmentState = getOrCreateStreamSegmentState(messageId);
     segmentState.queuedChars = 0;
@@ -2149,7 +2173,7 @@ function appendStreamChunk(messageId, chunkData, context, streamOperationId = nu
         const storedContext = messageContextMap.get(messageId);
         if (storedContext) {
             if (context.agentName) storedContext.agentName = context.agentName;
-            if (context.agentId) storedContext.agentId = context.agentId;
+            if (context.agentId && !storedContext.isGuestMessage) storedContext.agentId = context.agentId;
             messageContextMap.set(messageId, storedContext);
         }
     }
@@ -2335,20 +2359,32 @@ async function projectStreamTerminalInternal(messageId, finishReason, context, f
             if (contentDiv) {
                 // Replacement owns cleanup, including island-instance preservation.
 
-                const renderText = source => {
+                const hosted = Array.isArray(assistantSegments);
+                const collectStyles = hosted && typeof refs.updateStreamScopedCss === 'function';
+                const renderText = (source, cssChunks) => {
                     const prepared = refs.prepareFinalTextForRender?.(messageId, source, message.role || 'assistant', historyForThisMessage)
                         ?? { text: source, role: message.role || 'assistant', depth: 0 };
                     let text = prepared.text;
                     if (prepared.role === 'assistant') {
                         text = refs.prepareAnimationIslands?.(text, messageItem, { terminal: true }) ?? text;
-                        text = refs.processAssistantScopedHtmlContent?.(text, messageItem.id || null, messageItem, { observeProjectForge: !Array.isArray(assistantSegments) }) ?? text;
+                        const styleOptions = collectStyles
+                            ? { injectStyles: false, cssChunks, observeProjectForge: false }
+                            : { observeProjectForge: !hosted };
+                        text = refs.processAssistantScopedHtmlContent?.(
+                            text, messageItem.id || null, messageItem, styleOptions
+                        ) ?? text;
                     }
                     return parseFullStreamContent(text, { messageRole: prepared.role, depth: prepared.depth });
                 };
-                if (Array.isArray(assistantSegments)) refs.observeStreamSource?.(finalFullText, messageItem, assistantSegments);
-                const rawHtml = Array.isArray(assistantSegments)
-                    ? renderHostedAssistantSegments(assistantSegments, renderText, contentDiv.ownerDocument)
-                    : renderText(finalFullText);
+                let rawHtml;
+                if (hosted) {
+                    refs.observeStreamSource?.(finalFullText, messageItem, assistantSegments);
+                    const rendered = prepareHostedAssistantSegments(assistantSegments, renderText,
+                        collectStyles ? chunks => refs.updateStreamScopedCss(chunks, messageItem.id, messageItem) : null);
+                    rawHtml = renderHostedAssistantSegments(rendered, html => html, contentDiv.ownerDocument);
+                } else {
+                    rawHtml = renderText(finalFullText);
+                }
 
                 if (typeof refs.renderPostProcessedHtml === 'function') {
                     await refs.renderPostProcessedHtml(contentDiv, rawHtml, {
@@ -2511,7 +2547,7 @@ async function dispose() {
         messageInitializationStatus.clear();
         for (const waiters of messageInitializationWaiters.values()) waiters.forEach(resolve => resolve(false));
         messageInitializationWaiters.clear();
-        refs.transientStreamHistory.dispose?.();
+        refs.transientStreamHistory?.dispose?.();
         messageContextMap.clear();
         viewContextCache.clear();
         streamMessageModels.clear();
@@ -2548,7 +2584,7 @@ function snapshotConversation(identity) {
         snapshots.push(Object.freeze({
             conversation: Object.freeze({
                 itemType: context.isGroupMessage ? 'group' : 'agent',
-                itemId: context.isGroupMessage ? context.groupId : context.agentId,
+                itemId: context.groupId || context.hostAgentId || context.agentId,
                 topicId: context.topicId,
             }),
             message: Object.freeze({ ...(streamMessageModels.get(messageId) || { id: messageId }) }),
@@ -2630,6 +2666,7 @@ return Object.freeze({
     isStreamFrameParked,
     snapshotConversation,
     reconcileConversation: (...args) => trackAsyncOperation(reconcileConversation(...args)),
+    catchUpStreamFrame,
     isMessageInitialized: (messageId) => {
         // Check if message is being tracked by streamManager
         return messageInitializationStatus.has(messageId);

@@ -16,6 +16,7 @@ function fixture(t, result = { success: true }) {
     const render = model => {
         const node = root.appendChild(doc.createElement('div'));
         node.dataset.messageId = model.id;
+        node.previewModel = model;
         node.className = model.isThinking ? 'thinking' : '';
         return node;
     };
@@ -127,4 +128,81 @@ test('续写被拒、排队没收下或核心只做普通停止时，撤掉对�
     preview.end({ id: 'reply', phase: 'cancelled' });
     assert.equal(input.value, '');
     assert.equal(user.className, '');
+});
+
+test('重新回复等待首包期间切回话题或视图重连：turn.replaces 收起已上屏与后分批插入的旧气泡，失败时原地还原', async t => {
+    const { preview, root } = fixture(t);
+    const doc = root.ownerDocument;
+    const specialId = 'a_old_"quote"\\slash_\u200B_zw';
+    const tailBubble = root.appendChild(doc.createElement('div'));
+    tailBubble.dataset.messageId = 'a_tail';
+
+    // 切回话题时新渲染的 DOM 没有点击时的 regenerate-hidden，start 接手应立即收起
+    preview.start({ id: 'regen_1', entryId: 'e_regen', questionAgeMs: 0, replaces: [specialId, 'a_tail'] }, { id: 'regen_1' });
+    assert.equal(tailBubble.classList.contains('regenerate-hidden'), true);
+    assert.equal(tailBubble.dataset.pendingReplacement, 'regen_1');
+
+    // 分批历史加载随后往顶部插入更早的待替换气泡（含引号/反斜杠/零宽字符标识），应在同一微任务内自动收起
+    const olderBubble = doc.createElement('div');
+    olderBubble.dataset.messageId = specialId;
+    root.insertBefore(olderBubble, root.firstChild);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(olderBubble.classList.contains('regenerate-hidden'), true);
+    assert.equal(olderBubble.dataset.pendingReplacement, 'regen_1');
+
+    // 视图闪断重连：reset 先揭开，重连首帧再次 start 仍能可靠收起
+    preview.reset();
+    assert.equal(tailBubble.classList.contains('regenerate-hidden'), false);
+    assert.equal(olderBubble.classList.contains('regenerate-hidden'), false);
+    preview.start({ id: 'regen_1', entryId: 'e_regen', questionAgeMs: 0, replaces: [specialId, 'a_tail'] }, { id: 'regen_1' });
+    assert.equal(tailBubble.classList.contains('regenerate-hidden'), true);
+    assert.equal(olderBubble.classList.contains('regenerate-hidden'), true);
+
+    // 请求未发出即失败收尾：全部原地还原，且观察器已断开不再误伤后续节点
+    preview.end({ id: 'regen_1', phase: 'failed' });
+    assert.equal(tailBubble.classList.contains('regenerate-hidden'), false);
+    assert.equal(olderBubble.classList.contains('regenerate-hidden'), false);
+    assert.equal(tailBubble.dataset.pendingReplacement, undefined);
+    assert.equal(olderBubble.dataset.pendingReplacement, undefined);
+
+    const afterEnd = doc.createElement('div');
+    afterEnd.dataset.messageId = 'a_tail';
+    root.appendChild(afterEnd);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(afterEnd.classList.contains('regenerate-hidden'), false);
+});
+
+test('圈人首位访客首屏署名正确，流式接管复用同一气泡', t => {
+    const { preview, root } = fixture(t);
+    const guest = { agentId: 'b', name: '乙', avatarUrl: 'b.png', avatarColor: 'blue' };
+    preview.begin(message, guest);
+    const node = root.lastChild;
+    assert.equal(node.previewModel.isGuestMessage, true);
+    for (const [key, value] of Object.entries(guest)) assert.equal(node.previewModel[key], value);
+    preview.start(turn, { ...guest, isGuestMessage: true });
+    assert.equal(root.lastChild, node);
+    assert.equal(node.dataset.messageId, turn.id);
+});
+
+test('首帧为访客时移除错误主场占位，停止仍交给真实回复', async t => {
+    const { preview, root, calls } = fixture(t);
+    const local = preview.begin(message);
+    const node = root.lastChild;
+    const stopping = preview.stop({ ...stop, reply: local.id });
+    preview.start(turn, { agentId: 'b', isGuestMessage: true });
+    await stopping;
+    assert.equal(node.isConnected, false);
+    assert.deepEqual(calls, [['stop', stop]]);
+});
+
+test('合并提交沿用首条 ID，投影先到或回执先到都不残留第二条', t => {
+    for (const first of [true, false]) {
+        const { preview, rows } = fixture(t);
+        const row = preview.enqueue({}, { id: 'u2', role: 'user', content: '后' });
+        const merged = [{ entryId: 'e', message: { id: 'u1', role: 'user', content: '前\n后' } }];
+        if (first) preview.setRows(merged);
+        preview.submitted(row, { success: true, queued: true, id: 'e', messageId: 'u1' });
+        if (!first) preview.setRows(merged);
+        assert.deepEqual(rows(), merged);
+    }
 });

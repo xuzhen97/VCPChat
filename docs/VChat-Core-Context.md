@@ -89,8 +89,8 @@ tests/core-request/
 
 ```json
 {
-  "userDataRoot": "H:\\VCPChat\\AppData\\UserData",
-  "agentsRoot": "H:\\VCPChat\\AppData\\Agents",
+  "userDataRoot": "<AppData>\\UserData",
+  "agentsRoot": "<AppData>\\Agents",
   "music": { "song": { "title": "雨", "artist": "林", "album": "" } },
   "systemAppend": {
     "agent_lin": [
@@ -129,7 +129,7 @@ tests/core-request/
 
 ```json
 { "materials": [ { "topic": { "ownerId": "agent_lin", "topicId": "topic_a" }, "id": "reply_1", "ask": "ask_5f0c…", "needs": [
-  { "kind": "attachmentFrames", "source": "file:///H:/VCPChat/AppData/UserData/attachments/aaaa.png" },
+  { "kind": "attachmentFrames", "source": "file:///<AppData>/UserData/attachments/aaaa.png" },
   { "kind": "liveReference", "key": "D:\\Books\\书单.md", "attachment": { "name": "书单.md", "isLiveReference": true, "sourcePath": "D:\\Books\\书单.md" } },
   { "kind": "workspace", "text": "…{{VCPChatWorkSpace}}…" },
   { "kind": "canvas" },
@@ -213,3 +213,14 @@ tests/core-request/
 - 用户正则每条规则对每段文本限时 1 秒：超时则该规则对这段文本不生效并记警告；超时的求值在后台跑完之前，同一规则直接跳过。
 
 沿用的旧行为：父话题快照与子话题历史连成一串后取最新检查点之后的部分，因此子话题压缩过后快照不再进入请求。
+
+## 7. 单聊主场访客会话（`allowedGuests` / `speakers`）
+
+单聊话题（`ownerType: "agent"`）支持在不改变话题归属与唯一历史文件（`UserData/<hostAgentId>/topics/<topicId>/history.json`）的前提下，按白名单邀请其他助手临时入场发言：
+
+- **话题级准入**：`Agents/<hostAgentId>/config.json` 中对应 `topics[]` 条目的可选字段 `allowedGuests: string[]`。`submit` 在 `!group` 且带 `speakers` 时须满足 `trigger == "reply"` 且列表非空；每位 `id` 须为合法路径段、`Agents/<id>/config.json` 可读，且等于 `ownerId` 或位于 `allowedGuests` 内，否则当场拒绝 `INVALID_REQUEST`（`"指定的访客未获准进入当前话题"`）。允许 `removeFrom` 搭配单元素 `speakers: [guestId]` 重做单条访客回复；`remove` 与 `opening` 仍仅限群聊。
+- **顺序出队与自动回落**：`speakers` 去重保序执行；队首出队时，剩余项以无 `message` 的内部续接项插回队首（`stop(all)` 会直接丢弃且不退回草稿框）。`first == ownerId` 视同话题主发言；否则作为访客轮次执行。全部说完后不触发自动裁决，下一条不带 `speakers` 的消息自动回落话题主。支持无 `message` 的纯邀请，临时提示按用户、话题主及本轮发言者动态生成，可附加 `prompt`。
+- **发言者覆盖**：主输入框 @ 同时显示 Agent 和文档候选。多名按首次出现顺序、按 ID 去重，话题主也可显式排入；英文忽略大小写，中文可用至少两字的唯一后缀，完整名优先。单聊仍由话题主加载历史、楼层窗口、压缩检查点及预算预检；访客仅覆盖人格、模型和作者资料，不另存压力环。
+- **临时邀请**：以原有临时提示管线追加主场和轮到谁发言，不落历史。保留历史角色与工具字段。访客非空正文按 TopicSponsor 格式添加一次 `[姓名的发言]:` 和换行，分段同步。访客结束后不自动召回话题主；空闲时可手动触发一轮心流续写。
+- **终稿落盘**：单聊访客回复写入 `role: "assistant", id, name, agentId: guestId, hostAgentId: ownerId, topicId, isGuestMessage: true, isGroupMessage: false, model, modelSource, avatarUrl, avatarColor, timestamp, isThinking: false, content, finishReason, contextUsage`（不含 `prefixEstimate`）。
+- **TopicSponsor:InviteGuest**：`name, topic_id, prompt?`。传当前发言所在的单聊话题 ID，按现役主回复条件直接提交无消息邀请，排队到出队时才读历史。停止全部清队，失败沿用单聊暂停。首次邀请自动合并访客名单，客户端不另弹确认框；如有来源信息则核对其与话题主的一致性。

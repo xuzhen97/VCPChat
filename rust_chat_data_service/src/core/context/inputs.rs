@@ -2,9 +2,10 @@
 
 use std::path::Path;
 
-use super::jsx::{is, is_true, set, str_of};
-use super::{Failure, Inputs, Request, SideChat};
-use crate::core::reply::js::{parse, Value};
+use super::jsx::{is, is_true, set, str_of, truthy};
+use super::{group, system, Failure, Guest, Inputs, Request, SideChat};
+use crate::core::history::valid_segment;
+use crate::core::reply::js::{parse, trim, Value};
 
 /// `fs.readJson`：UTF-8，容忍开头的 BOM；文件不存在或不是合法 JSON 时为 None。
 pub(super) fn read_json(path: &Path) -> Option<Value> {
@@ -47,7 +48,42 @@ pub fn load(app_data: &Path, request: Request) -> Result<Inputs, Failure> {
         rules_user: read_json(&app_data.join("VCPChatTarven.json")),
         rules_official: read_json(&app_data.join("VCPChatTarven.official.json")),
         songlist: read_json(&app_data.join("songlist.json")),
+        guest: None,
     })
+}
+
+/// 只覆盖发言身份，历史、楼层、压缩状态始终来自 load()。
+pub fn use_guest(app_data: &Path, inputs: &mut Inputs, guest_id: &str) -> Result<(), Failure> {
+    if !valid_segment(guest_id) { return Err(Failure::Invalid("访客标识无效".into())); }
+    let guest_dir = app_data.join("Agents").join(guest_id);
+    let Some(mut config) = read_json(&guest_dir.join("config.json")).filter(|config| matches!(config, Value::Obj(_)) && !truthy(config.get("error"))) else {
+        return Err(Failure::Invalid(format!("未找到访客 {guest_id} 的配置。")));
+    };
+    let request = &mut inputs.request;
+    let host_config = &inputs.config;
+    if let Some(model) = &request.options.model {
+        set(&mut config, "model", Value::Str(model.clone()));
+    }
+    if request.options.stream {
+        set(&mut config, "streamOutput", Value::Bool(true));
+    }
+    let host_name = system::agent_name(&host_config, &request.owner_id);
+    let host_name = str_of(Some(&host_name))
+        .map(trim)
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| request.owner_id.encode_utf16().collect(), <[u16]>::to_vec);
+    let avatar = group::AVATAR_EXTENSIONS.iter().map(|ext| format!("avatar{ext}")).find_map(|name| {
+        let path = guest_dir.join(&name);
+        path.exists().then(|| (name, group::mtime_ms(&path)))
+    });
+    let username = str_of(inputs.settings.get("userName")).map(String::from_utf16_lossy).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "用户".into());
+    let guest_name = system::agent_name(&config, guest_id);
+    let speaker = str_of(Some(&guest_name)).map(String::from_utf16_lossy).unwrap_or_else(|| guest_id.to_owned());
+    let mut invite = format!("[系统提示:] 以上是用户「{username}」与话题主「{}」及其他参与者的对话。你受邀参与本轮讨论，请以自己的身份回应。接下来轮到「{speaker}」发言。", String::from_utf16_lossy(&host_name));
+    if let Some(task) = request.prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) { invite.push('\n'); invite.push_str(task); }
+    request.prompt = Some(invite);
+    inputs.guest = Some(Guest { agent_id: guest_id.to_owned(), host_name, config, avatar });
+    Ok(())
 }
 
 /// 辅助对话的父话题快照：建子话题时固化在它的目录里（`sideChatHandlers.js` 的 `side-chat:list-metadata`）。

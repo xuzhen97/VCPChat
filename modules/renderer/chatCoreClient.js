@@ -46,9 +46,16 @@ export function createChatCoreClient({
 
     const command = (name, body) => api.chatCoreCommand(name, body);
 
-    // 回复属于谁：单聊是话题的 Agent；群聊是这一条的发言成员，名字与头像由窗口从成员表取（可以是异步的）。
+    // 群成员与单聊访客用各自的显示资料；访客发言不改变单聊话题的归属。
     async function speakerContext(topic, speaker) {
-        const member = await Promise.resolve(describe(toScope(topic), speaker)).catch(() => null) || {};
+        const member = await Promise.resolve().then(() => describe(toScope(topic), speaker)).catch(() => null) || {};
+        if (topic.ownerType === 'agent') {
+            return {
+                agentId: topic.ownerId, hostAgentId: topic.ownerId, speakerAgentId: speaker,
+                agentName: member.name || speaker, avatarUrl: member.avatarUrl ?? null, avatarColor: member.avatarColor ?? null,
+                topicId: topic.topicId, isGuestMessage: true, isGroupMessage: false,
+            };
+        }
         return {
             groupId: topic.ownerId, topicId: topic.topicId, agentId: speaker || undefined,
             agentName: member.name || speaker || undefined,
@@ -96,7 +103,8 @@ export function createChatCoreClient({
             turns.set(id, state);
         }
         const settled = SETTLED.has(turn.phase);
-        if (!state.context && state.topic.ownerType !== 'group') {
+        const guest = state.topic.ownerType === 'agent' && state.speaker && state.speaker !== state.topic.ownerId;
+        if (!state.context && state.topic.ownerType !== 'group' && !guest) {
             state.context = { agentId: state.topic.ownerId, topicId: state.topic.topicId };
         } else if (!state.context) {
             const context = await speakerContext(state.topic, state.speaker);
@@ -109,9 +117,12 @@ export function createChatCoreClient({
             const author = context.isGroupMessage ? {
                 name: context.agentName, avatarUrl: context.avatarUrl, avatarColor: context.avatarColor,
                 isGroupMessage: true, groupId: context.groupId,
+            } : context.isGuestMessage ? {
+                name: context.agentName, avatarUrl: context.avatarUrl, avatarColor: context.avatarColor,
+                hostAgentId: context.hostAgentId, speakerAgentId: context.speakerAgentId, isGuestMessage: true,
             } : describe(scope);
             const message = {
-                id, role: 'assistant', ...author, agentId: context.agentId, topicId: context.topicId,
+                id, role: 'assistant', ...author, agentId: context.isGuestMessage ? context.speakerAgentId : context.agentId, topicId: context.topicId,
                 content: '', isThinking: true, timestamp: Date.now(), context, streamOperationId: id,
             };
             if (!context.isGroupMessage) preview?.start(turn, message);
@@ -132,6 +143,8 @@ export function createChatCoreClient({
             } else if (item.calls) stream.appendStreamChunk(id, { vcpHostedToolCalls: item.calls }, context, id);
             else if ('preview' in item) stream.appendStreamChunk(id, { vcpFcPreview: item.preview }, context, id);
         }
+        // 刚接上的回复（切回话题、重连）：已生成的正文随气泡同一帧画出，不先露出“思考中”再长高。
+        if (!resuming && state.started && turn.append?.length) stream.catchUpStreamFrame?.(id);
         // 上下文读数用的三样，不是正文：原样交给订阅者。存档通知在前，它之后的用量才作数。
         if (state.started && turn.checkpoint) emitTurn({ type: 'checkpoint', messageId: id, context, checkpoint: turn.checkpoint });
         if (state.started && turn.usage) emitTurn({ type: 'usage', messageId: id, context, usage: turn.usage, inputAudit: turn.inputAudit ?? null });
@@ -183,7 +196,9 @@ export function createChatCoreClient({
                     entryId: entry.id, core: true, scope, topic: item.topic, committed: false, deferred: true,
                     state: item.paused && index === 0 ? 'failed' : 'queued', error: item.paused || '',
                     message: invited ? { id: entry.messageId, name: invited.name || '成员', avatarUrl: invited.avatarUrl, content: invited.content }
-                        : { id: entry.messageId, role: entry.role, content: entry.preview || (entry.continuation ? '继续未完成的任务' : '') },
+                        : { id: entry.messageId, role: entry.role, content: entry.preview || (entry.continuation ? '继续未完成的任务' : ''),
+                            ...(entry.name ? { name: entry.name } : {}),
+                            ...(entry.mergedSubmitIds?.length ? { _mergedSubmitIds: entry.mergedSubmitIds } : {}) },
                 };
             });
             // 群聊的一轮停着而没有排队（成员的请求没组装成、裁决失败、重启后）：原因与“继续”也要有一行可看可点。

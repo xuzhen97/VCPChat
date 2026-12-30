@@ -11,6 +11,7 @@ pub struct ReadyEdit {
 }
 
 pub struct RejectedPreparation {
+    pub relative: String,
     pub snapshot_hash: String,
     pub outcome: Outcome,
 }
@@ -94,6 +95,23 @@ pub(crate) fn new_tree_sitter_error(path: &Path, before: &str, after: &str)
         (node.kind_id(), node.is_missing(), &source.as_bytes()[node.byte_range()])
     }
     let Some(lang) = Lang::from_path(path) else { return Ok(None); };
+    if lang == Lang::Lean {
+        let before_diags = crate::lean::lex_issues(before);
+        let after_diags = crate::lean::lex_issues(after);
+        let mut prev = std::collections::HashMap::<(&'static str, String), usize>::new();
+        for d in before_diags {
+            *prev.entry((d.rule_id, d.message)).or_default() += 1;
+        }
+        for d in after_diags {
+            let count = prev.entry((d.rule_id, d.message)).or_default();
+            if *count > 0 {
+                *count -= 1;
+            } else {
+                return Ok(Some(d.line));
+            }
+        }
+        return Ok(None);
+    }
     let (before, before_lang) = crate::sfc::prepare(lang, before);
     let (after, after_lang) = crate::sfc::prepare(lang, after);
     let mut parser = Parser::new();
@@ -181,6 +199,7 @@ pub(crate) fn prepare_with_expected(
         Ok(plan)=>Ok(Preparation::Ready(ReadyEdit {path,snapshot,plan})),
         Err(outcome)=> {
             let rejected=RejectedPreparation {
+                relative:path.relative,
                 snapshot_hash:snapshot.hash.clone(),
                 outcome,
             };

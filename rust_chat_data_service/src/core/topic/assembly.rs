@@ -69,7 +69,13 @@ impl Owner {
             options: reply.entry.options.as_ref().and_then(|options| parse_json(options.get()).ok()).map(|options| Options::parse(&options)).unwrap_or_default(),
         };
         let instruction = reply.invite.as_ref().and_then(|invite| invite.instruction.clone());
-        self.assembly = Some(Pending::new(Plan { request, compress: reply.entry.compress, speaker: reply.speaker.clone(), instruction }));
+        self.assembly = Some(Pending::new(Plan {
+            request,
+            compress: reply.entry.compress,
+            speaker: reply.speaker.clone(),
+            guest: !self.group() && reply.speaker.is_some(),
+            instruction,
+        }));
         self.assemble(None);
     }
 

@@ -71,7 +71,8 @@ const RECEIPT_DAYS: i64 = 30;
 const MAX_RECEIPT_CHARS: usize = 256;
 const TARGET_GONE: &str = "要替换的消息已不在历史里，未作改动";
 const TOPIC_GONE: &str = "话题不存在或已删除";
-const GROUP_ONLY: &str = "speakers、remove、opening 只用于群聊话题";
+const GROUP_ONLY: &str = "remove、opening 只用于群聊话题";
+const GUEST_DENIED: &str = "指定的访客未获准进入当前话题";
 const REDO_GONE: &str = "要重做的消息已不在历史里，或不是这位成员的回复";
 /// 自然随机模式回看的条数，另加触发消息本身。
 const SCENE_LINES: usize = 8;
@@ -90,6 +91,8 @@ const UNREAD: &str = "话题记录读不了，未作改动";
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Submit {
     pub topic: TopicKey,
+    /// 可选的投递前置条件：邀请到达时仍须是原话题主回复。
+    pub expected_host_reply: Option<String>,
     pub message: Option<Box<RawValue>>,
     pub remove_from: Option<String>,
     #[serde(default)]
@@ -109,6 +112,9 @@ pub struct Submit {
     pub remove: Option<String>,
     /// JEV 群：随机一位开场，或强制再裁决一次。
     pub opening: Option<Opening>,
+    /// 与 `trigger: reply` 同用：排队期间这个话题有请求发出时，入场不再请求回复（见 `Entry::unless_sent`）。
+    #[serde(default)]
+    pub unless_sent: bool,
 }
 
 /// 停止的范围。单聊只有 `all`。
@@ -822,8 +828,9 @@ impl Owner {
         self.record.topic.owner_type == OwnerType::Group
     }
 
-    /// 请求没有发出的回复：单聊的意图回到队首，群聊的成员回到计划最前。
+    /// 请求没有发出的回复：单聊（含受邀访客）的意图回到队首，群聊的成员回到计划最前。
     fn put_back(&mut self, reply: ReplyRecord) {
+        let is_group = self.group();
         match (reply.speaker, &mut self.record.round) {
             (Some(speaker), Some(round)) => {
                 round.invited.retain(|invited| *invited != speaker);
@@ -835,6 +842,7 @@ impl Owner {
                     }
                 }
             }
+            (Some(_), None) if !is_group => self.record.queue.insert(0, again(reply.entry)),
             // 这一轮已经被停掉。
             (Some(_), None) => {}
             (None, _) => self.record.queue.insert(0, again(reply.entry)),
@@ -985,6 +993,10 @@ impl Owner {
             role: Option<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
             preview: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            name: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            merged_submit_ids: Option<Vec<String>>,
             continuation: bool,
             /// 群聊里点名的成员；没有正文的一项靠它说明是什么。
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -1003,6 +1015,12 @@ impl Owner {
                     message_id: entry.message.as_deref().and_then(message_id),
                     role: entry.message.as_deref().and_then(message_role),
                     preview: entry.preview.as_deref(),
+                    name: entry.message.as_deref().and_then(|m| {
+                        #[derive(Deserialize)]
+                        struct Sender { name: String }
+                        serde_json::from_str::<Sender>(m.get()).ok().map(|s| s.name)
+                    }),
+                    merged_submit_ids: entry.message.as_deref().and_then(merged_ids),
                     continuation: entry.continuation,
                     speakers: entry.speakers.as_deref(),
                     redo: entry.remove.is_some(),
@@ -1244,6 +1262,7 @@ impl Owner {
                     speakers: None,
                     remove: None,
                     opening: None,
+                    unless_sent: false,
                 };
                 let list = if back { &mut self.record.returned } else { &mut self.record.queue };
                 list.push(entry);
@@ -1261,12 +1280,59 @@ impl Owner {
         Ok(())
     }
 
-    /// 群聊才有的字段，在接受之前核对：被拒的意图当场告诉调用方，不留到轮到它时。
+    /// 单聊访客准入校验：每位 `id` 须为安全路径段、配置可读，且等于话题主或位于本话题 `allowedGuests` 内。
+    async fn check_guests(&self, speakers: &[String]) -> ServiceResult<()> {
+        let agents_dir = self.shared.groups.agents_dir.clone();
+        let owner_id = self.record.topic.owner_id.clone();
+        let topic_id = self.record.topic.topic_id.clone();
+        let unique = dedup_speakers(speakers);
+        let allowed = tokio::task::spawn_blocking(move || {
+            let Some(host) = read_agent_obj(&agents_dir, &owner_id) else {
+                return false;
+            };
+            let guests: HashSet<String> = host
+                .get("topics")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|topics| topics.iter().find(|topic| topic.get("id").and_then(serde_json::Value::as_str) == Some(topic_id.as_str())))
+                .and_then(|topic| topic.get("allowedGuests"))
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            unique.iter().all(|id| {
+                super::history::valid_segment(id)
+                    && (id == &owner_id || guests.contains(id))
+                    && read_agent_obj(&agents_dir, id).is_some()
+            })
+        })
+        .await
+        .map_err(ServiceError::internal)?;
+        if allowed {
+            Ok(())
+        } else {
+            Err(ServiceError::InvalidRequest(GUEST_DENIED.into()))
+        }
+    }
+
+    /// 群聊字段与单聊访客准入在接受之前核对：被拒的意图当场告诉调用方，不留到轮到它时。
     async fn check_group(&self, submit: &Submit) -> ServiceResult<()> {
         let invalid = |reason: &str| Err(ServiceError::InvalidRequest(reason.into()));
         if !self.group() {
-            let plain = submit.speakers.is_none() && submit.remove.is_none() && submit.opening.is_none();
-            return if plain { Ok(()) } else { invalid(GROUP_ONLY) };
+            if submit.remove.is_some() || submit.opening.is_some() {
+                return invalid(GROUP_ONLY);
+            }
+            if let Some(speakers) = submit.speakers.as_deref() {
+                if submit.trigger != Trigger::Reply || speakers.is_empty() {
+                    return invalid("单聊访客邀请须指定 trigger: reply 且 speakers 非空");
+                }
+                if submit.remove_from.is_some() && speakers.len() != 1 {
+                    return invalid("重新回复访客时只能指定一位发言者");
+                }
+                self.check_guests(speakers).await?;
+            }
+            return Ok(());
         }
         if submit.remove_from.is_some() {
             return invalid("群聊话题的重做用 remove 与 speakers");
@@ -1288,6 +1354,11 @@ impl Owner {
     }
 
     async fn accept(&mut self, submit: Submit, receipt: Option<(String, String)>) -> ServiceResult<Submitted> {
+        if let Some(expected) = &submit.expected_host_reply {
+            if self.group() || !self.record.reply.as_ref().is_some_and(|r| &r.id == expected && r.speaker.is_none() && self.unsaved.is_none()) {
+                return Err(ServiceError::Conflict("发起邀请的主回复已结束或发生变化".into()));
+            }
+        }
         self.check_group(&submit).await?;
         let busy = self.record.reply.is_some() || !self.record.queue.is_empty() || self.record.round.is_some();
         if submit.immediate && busy {
@@ -1295,6 +1366,10 @@ impl Owner {
         }
         let message = submit.message.as_deref();
         let id = message.and_then(message_id);
+        let user = message.and_then(message_role).as_deref() == Some("user");
+        if user && message.is_some_and(|m| merged_ids(m).is_some()) {
+            return Err(ServiceError::InvalidRequest("_mergedSubmitIds 仅供队列维护".into()));
+        }
         // 照做就是删掉这条消息和它后面的全部内容，却什么都不发：重新回复不带消息，改写走 `history`。
         if id.is_some() && id == submit.remove_from {
             return Err(ServiceError::InvalidRequest("removeFrom 不能指向这次提交的消息自己".into()));
@@ -1305,9 +1380,10 @@ impl Owner {
             .record
             .queue
             .iter()
-            .find(|entry| id.is_some() && entry.message.as_deref().and_then(message_id) == id)
+            .find(|entry| id.as_ref().is_some_and(|id| entry.message.as_deref().is_some_and(|m| submitted_as(m, id))))
         {
-            let done = again(Some(&entry.id));
+            let mut done = again(Some(&entry.id));
+            done.message_id = entry.message.as_deref().and_then(message_id);
             return self.acknowledge(done, receipt).await;
         }
         // 正在回复的就是这条消息：重发的提交不再排一次。
@@ -1315,12 +1391,16 @@ impl Owner {
             let done = again(Some(&reply.entry.id));
             return self.acknowledge(done, receipt).await;
         }
+        let mut can_merge = false;
         // 已经在历史里：上一次提交其实成功了（调用方等超时后重发），不再排队，也不再回复。
         if let (Some(id), None) = (id.clone(), &submit.remove_from) {
-            let present = move |messages: &mut Messages| Ok(position(messages, &id).is_some());
-            // 历史一时读不了就照常排队，入场时再分辨。
-            if self.shared.history.mutate(&self.record.topic, present).await.unwrap_or(false) {
-                let done = again(None);
+            let present = move |messages: &mut Messages| Ok(messages.iter().rev().find(|m| submitted_as(m, &id)).and_then(|m| message_id(m)));
+            // 历史一时读不了就照常排队，入场时再分辨；不能把未核实的重试拼进另一条。
+            let checked = self.shared.history.mutate(&self.record.topic, present).await;
+            can_merge = checked.is_ok();
+            if let Ok(Some(canonical)) = checked {
+                let mut done = again(None);
+                done.message_id = Some(canonical);
                 return self.acknowledge(done, receipt).await;
             }
         }
@@ -1339,7 +1419,6 @@ impl Owner {
                 return Err(ServiceError::Conflict(REDO_GONE.into()));
             }
         }
-        let user = message.and_then(message_role).as_deref() == Some("user");
         let preview = message.and_then(preview);
         let entry = Entry {
             id: Uuid::new_v4().to_string(),
@@ -1353,10 +1432,30 @@ impl Owner {
             takeover: false,
             preview,
             options: submit.options,
-            speakers: submit.speakers,
+            speakers: if self.group() { submit.speakers } else { submit.speakers.map(|list| dedup_speakers(&list)) },
             remove: submit.remove,
             opening: submit.opening,
+            unless_sent: submit.unless_sent && !user,
         };
+        if user && can_merge && !self.group() {
+            if let Some(tail) = self.record.queue.last().filter(|tail| !self.redo.contains(&tail.id)) {
+                if let Some(merged) = merge_user(tail, &entry) {
+                    let done = Submitted { id: Some(tail.id.clone()), message_id: message_id(&merged), replayed: false, queued: true };
+                    let tail = self.record.queue.last_mut().unwrap();
+                    let before = Before { entry: tail.id.clone(), message: tail.message.replace(merged), preview: tail.preview.take() };
+                    tail.preview = tail.message.as_deref().and_then(self::preview);
+                    let receipts = self.record.receipts.clone();
+                    self.note_receipt(receipt, &done);
+                    if let Err(error) = self.persist().await {
+                        self.restore(vec![before]);
+                        self.record.receipts = receipts;
+                        return Err(error);
+                    }
+                    self.negotiate();
+                    return Ok(done);
+                }
+            }
+        }
         let entry_id = entry.id.clone();
         let done = Submitted { id: Some(entry_id.clone()), message_id: id, replayed: false, queued: busy };
         let receipts = self.record.receipts.clone();
@@ -1814,13 +1913,14 @@ impl Owner {
                 self.rounds = 0;
             }
             self.record.queue.remove(0);
-            // 后面还有来信时合在一轮里回应，直到用户消息为止。邀请与开场各是各的，不并进后面的消息。
-            let more = !user
-                && !entry.continuation
-                && entry.speakers.is_none()
-                && entry.opening.is_none()
-                && self.record.queue.first().is_some_and(|next| next.message.is_some() && next.remove_from.is_none());
-            let automatic = !user && !entry.continuation && entry.message.is_some();
+            // 单聊按 FIFO 写完兼容的连续消息再唤醒一次。群聊仍按原轮次计划处理。
+            let more = self.record.queue.first().is_some_and(|next| if group {
+                !user && !entry.continuation && entry.speakers.is_none() && entry.opening.is_none()
+                    && next.message.is_some() && next.remove_from.is_none()
+            } else {
+                compatible(&entry, next)
+            });
+            let automatic = !user && entry.answers.is_none() && !entry.continuation && entry.message.is_some();
             // 消息早已在历史里、又不是上次运行留下的：是重复提交，已经回复过。
             let wanted = entry.trigger == Trigger::Reply && (fresh || self.redo.remove(&entry.id));
             let spent = automatic && self.rounds >= MAX_AUTO_ROUNDS;
@@ -1833,6 +1933,17 @@ impl Owner {
             if wanted && more {
                 let next = &mut self.record.queue[0];
                 next.trigger = Trigger::Reply;
+                if !group {
+                    // 来信收尾也要按用户请求组装（当前消息、画布、自动轮数）。
+                    next.answers = if next.message.as_deref().and_then(message_role).as_deref() == Some("user") {
+                        None
+                    } else if user {
+                        entry.message.as_deref().and_then(message_id)
+                    } else {
+                        entry.answers.clone()
+                    };
+                    next.unless_sent &= entry.unless_sent;
+                }
                 next.takeover |= entry.takeover;
                 next.compress |= entry.compress;
                 next.prompt = next.prompt.take().or_else(|| entry.prompt.clone());
@@ -1852,17 +1963,52 @@ impl Owner {
                 // 回复的时间不早于它的提问。
                 self.started_at = stamp;
                 self.asked_at = (user && fresh).then(Instant::now);
+                let answers = entry.answers.clone().or_else(|| entry.message.as_deref().and_then(message_id));
+                let (speaker, entry_speakers, rest) = if let Some(speakers) = &entry.speakers {
+                    let mut iter = dedup_speakers(speakers).into_iter();
+                    match iter.next() {
+                        Some(first) => {
+                            let rest: Vec<String> = iter.collect();
+                            let speaker = (first != self.record.topic.owner_id).then_some(first.clone());
+                            (speaker, Some(vec![first]), (!rest.is_empty()).then_some(rest))
+                        }
+                        None => (None, None, None),
+                    }
+                } else {
+                    (None, None, None)
+                };
+                if let Some(rest) = rest {
+                    self.record.queue.insert(0, Entry {
+                        id: Uuid::new_v4().to_string(),
+                        message: None,
+                        remove_from: None,
+                        trigger: Trigger::Reply,
+                        prompt: entry.prompt.clone(),
+                        continuation: false,
+                        compress: false,
+                        answers: answers.clone(),
+                        takeover: false,
+                        preview: None,
+                        options: entry.options.clone(),
+                        speakers: Some(rest),
+                        remove: None,
+                        opening: None,
+                        unless_sent: false,
+                    });
+                }
                 self.record.reply = Some(ReplyRecord {
                     id: format!("reply_{}", Uuid::new_v4().simple()),
                     entry: Entry {
-                        answers: entry.answers.clone().or_else(|| entry.message.as_deref().and_then(message_id)),
-                        ..entry
+                        prompt: if speaker.is_none() && entry_speakers.is_some() && entry.message.is_none() && entry.answers.is_none() {
+                            Some("[系统提示:] 受邀发言已结束，请以话题主身份结合各方意见总结并回应用户。".into())
+                        } else { entry.prompt },
+                        answers, speakers: entry_speakers, ..entry
                     },
                     after,
                     sent: false,
                     message: None,
                     replaced,
-                    speaker: None,
+                    speaker,
                     invite: None,
                 });
             }
@@ -2030,6 +2176,7 @@ impl Owner {
                 speakers: None,
                 remove: None,
                 opening: None,
+                unless_sent: false,
             },
             after,
             sent: false,
@@ -2094,7 +2241,7 @@ impl Owner {
                 let replaced: Vec<String> = from.map(|at| messages[at..].iter().filter_map(|message| message_id(message)).collect()).unwrap_or_default();
                 let mut stored = None;
                 if let Some(message) = &message {
-                    if message_id(message).is_none_or(|id| position(messages, &id).is_none()) {
+                    if message_id(message).is_none_or(|id| !messages.iter().any(|m| submitted_as(m, &id))) {
                         let message = with_timestamp(message, next_timestamp(messages)).map_err(ServiceError::internal)?;
                         messages.push(message.clone());
                         stored = Some(message);
@@ -2183,6 +2330,19 @@ impl Owner {
         self.shared.views.close_prepare(id);
         if let Some(reply) = &mut self.record.reply {
             reply.sent = true;
+        }
+        // 这次请求开头会看到排队里来信报告的事，它们入场时不再请求回复。
+        // 群聊只认来信指定的那位成员（`speakers`）的这一轮：别人的发言不替他回应，他不会被跳过。
+        let (group, speaker) = (self.group(), self.record.reply.as_ref().and_then(|reply| reply.speaker.clone()));
+        for entry in self.record.queue.iter_mut().filter(|entry| entry.unless_sent) {
+            let seen = if group {
+                entry.speakers.as_ref().zip(speaker.as_ref()).is_some_and(|(all, speaker)| all.contains(speaker))
+            } else {
+                speaker.as_ref().is_none_or(|speaker| entry.speakers.as_ref().is_some_and(|all| all.contains(speaker)))
+            };
+            if seen {
+                entry.trigger = Trigger::None;
+            }
         }
         if let Err(error) = self.persist().await {
             // 记不下“已发出”就不发，否则重启后可能重复执行工具。
@@ -2306,9 +2466,10 @@ impl Owner {
         }
     }
 
-    /// 群聊第一波不在工具返回处让出：消息等当前成员说完再入场。
+    /// 群聊第一波与单聊访客轮次不在工具返回处让出：消息等当前发言者说完再入场。
     fn has_waiting(&self) -> bool {
-        !self.group() && self.paused.is_none() && self.record.queue.iter().any(|entry| entry.message.is_some())
+        let guest = self.record.reply.as_ref().is_some_and(|reply| reply.speaker.is_some());
+        !self.group() && !guest && self.paused.is_none() && self.record.queue.iter().any(|entry| entry.message.is_some())
     }
 
     /// 排队或预算变化时，告诉支持的后端在下一个工具返回处让出，或收回。
@@ -2470,6 +2631,7 @@ impl Owner {
                 speakers: None,
                 remove: None,
                 opening: None,
+                unless_sent: false,
             }),
         }
     }
@@ -2538,28 +2700,49 @@ impl Owner {
         let topic = &self.record.topic;
         let mut out;
         if let Some(speaker) = self.record.reply.as_ref().and_then(|record| record.speaker.as_deref()) {
-            out = "{\"role\":\"assistant\"".to_owned();
-            if let Some(name) = name {
-                out.push_str(&format!(",\"name\":{}", quote(name)));
+            if self.group() {
+                out = "{\"role\":\"assistant\"".to_owned();
+                if let Some(name) = name {
+                    out.push_str(&format!(",\"name\":{}", quote(name)));
+                }
+                out.push_str(&format!(",\"agentId\":{}", quote(speaker)));
+                if let Some(model) = author.and_then(|author| author.model.as_deref()) {
+                    let source = author.and_then(|author| author.model_source.as_ref());
+                    out.push_str(&format!(",\"model\":{},\"modelSource\":{}", quote(model), maybe(source)));
+                }
+                out.push(',');
+                reply.write_content(&mut out, outcome);
+                out.push_str(&format!(
+                    ",\"timestamp\":{},\"id\":{},\"isGroupMessage\":true,\"groupId\":{},\"topicId\":{}",
+                    self.started_at,
+                    quote(&self.reply_id()),
+                    quote(&topic.owner_id),
+                    quote(&topic.topic_id),
+                ));
+                if let Some(author) = author {
+                    out.push_str(&format!(",\"avatarUrl\":{},\"avatarColor\":{}", maybe(author.avatar_url.as_ref()), maybe(author.avatar_color.as_ref())));
+                }
+                out.push_str(",\"isThinking\":false");
+            } else {
+                out = format!("{{\"role\":\"assistant\",\"id\":{}", quote(&self.reply_id()));
+                if let Some(name) = name {
+                    out.push_str(&format!(",\"name\":{}", quote(name)));
+                }
+                out.push_str(&format!(
+                    ",\"agentId\":{},\"hostAgentId\":{},\"topicId\":{},\"isGuestMessage\":true,\"isGroupMessage\":false",
+                    quote(speaker),
+                    quote(&topic.owner_id),
+                    quote(&topic.topic_id),
+                ));
+                if let Some(author) = author {
+                    if let Some(model) = author.model.as_deref() {
+                        out.push_str(&format!(",\"model\":{},\"modelSource\":{}", quote(model), maybe(author.model_source.as_ref())));
+                    }
+                    out.push_str(&format!(",\"avatarUrl\":{},\"avatarColor\":{}", maybe(author.avatar_url.as_ref()), maybe(author.avatar_color.as_ref())));
+                }
+                out.push_str(&format!(",\"timestamp\":{},\"isThinking\":false,", self.started_at));
+                reply.write_attributed(&mut out, outcome, Some(name.unwrap_or(speaker)));
             }
-            out.push_str(&format!(",\"agentId\":{}", quote(speaker)));
-            if let Some(model) = author.and_then(|author| author.model.as_deref()) {
-                let source = author.and_then(|author| author.model_source.as_ref());
-                out.push_str(&format!(",\"model\":{},\"modelSource\":{}", quote(model), maybe(source)));
-            }
-            out.push(',');
-            reply.write_content(&mut out, outcome);
-            out.push_str(&format!(
-                ",\"timestamp\":{},\"id\":{},\"isGroupMessage\":true,\"groupId\":{},\"topicId\":{}",
-                self.started_at,
-                quote(&self.reply_id()),
-                quote(&topic.owner_id),
-                quote(&topic.topic_id),
-            ));
-            if let Some(author) = author {
-                out.push_str(&format!(",\"avatarUrl\":{},\"avatarColor\":{}", maybe(author.avatar_url.as_ref()), maybe(author.avatar_color.as_ref())));
-            }
-            out.push_str(",\"isThinking\":false");
         } else {
             out = format!(
                 "{{\"id\":{},\"role\":\"assistant\",\"agentId\":{},\"topicId\":{}",
@@ -2592,6 +2775,48 @@ impl Owner {
         out.push('}');
         RawValue::from_string(out).expect("reply message is valid JSON")
     }
+}
+
+// 仅提交去重认别名；编辑、删除和回复定位始终只认正式楼层 ID。
+fn merged_ids(message: &RawValue) -> Option<Vec<String>> {
+    if !message.get().contains("\"_mergedSubmitIds\"") { return None; }
+    #[derive(Deserialize)]
+    struct Aliases { #[serde(rename = "_mergedSubmitIds")] ids: Vec<String> }
+    serde_json::from_str::<Aliases>(message.get()).ok().map(|a| a.ids)
+}
+
+fn submitted_as(message: &RawValue, id: &str) -> bool {
+    message_id(message).as_deref() == Some(id) || merged_ids(message).is_some_and(|ids| ids.iter().any(|v| v == id))
+}
+
+fn compatible(a: &Entry, b: &Entry) -> bool {
+    let ordinary = |e: &Entry| e.message.is_some() && !e.continuation && e.speakers.is_none()
+        && e.opening.is_none() && e.remove.is_none() && e.remove_from.is_none();
+    ordinary(a) && ordinary(b) && a.options.as_deref().map(RawValue::get) == b.options.as_deref().map(RawValue::get)
+}
+
+fn merge_user(a: &Entry, b: &Entry) -> Option<Box<RawValue>> {
+    use serde_json::Value;
+    if !compatible(a, b) || a.prompt != b.prompt || a.answers.is_some() { return None; }
+    let mut left: Value = serde_json::from_str(a.message.as_ref()?.get()).ok()?;
+    let right: Value = serde_json::from_str(b.message.as_ref()?.get()).ok()?;
+    if left["role"] != "user" || right["role"] != "user" || left["name"] != right["name"] || left["agentId"] != right["agentId"] { return None; }
+    let key = match (&left["content"], &right["content"]) {
+        (Value::String(_), Value::String(_)) => "/content",
+        (Value::Object(x), Value::Object(y)) if x.len() == 1 && y.len() == 1 => "/content/text",
+        _ => return None,
+    };
+    let extra = right.pointer(key)?.as_str()?;
+    let Value::String(body) = left.pointer_mut(key)? else { return None };
+    if !body.is_empty() && !extra.is_empty() { body.push('\n'); }
+    body.push_str(extra);
+    if let Some(files) = right.get("attachments").filter(|v| !v.is_null()) {
+        if left["attachments"].is_null() { left["attachments"] = Value::Array(vec![]); }
+        left["attachments"].as_array_mut()?.extend(files.as_array()?.iter().cloned());
+    }
+    if left["_mergedSubmitIds"].is_null() { left["_mergedSubmitIds"] = Value::Array(vec![]); }
+    left["_mergedSubmitIds"].as_array_mut()?.push(right["id"].clone());
+    serde_json::value::to_raw_value(&left).ok()
 }
 
 /// 消息正文的开头，供排队列表显示。
@@ -2714,6 +2939,29 @@ fn same(a: &RawValue, b: &RawValue) -> bool {
     // 与 JS 比较 `JSON.stringify` 的结果一致：数字按值，键按顺序。
     let value = |raw: &RawValue| js::parse(&js::u(raw.get())).ok();
     a.get() == b.get() || value(a).is_some_and(|a| Some(a) == value(b))
+}
+
+/// 去重保序的发言者标识列表。
+fn dedup_speakers(speakers: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    speakers.iter().filter(|id| seen.insert((*id).clone())).cloned().collect()
+}
+
+/// 读取 `agents_dir/<id>/config.json` 并确认其为无错误标记的 JSON 对象。
+fn read_agent_obj(agents_dir: &std::path::Path, id: &str) -> Option<serde_json::Value> {
+    if !super::history::valid_segment(id) {
+        return None;
+    }
+    let text = std::fs::read_to_string(agents_dir.join(id).join("config.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let has_error = value.get("error").is_some_and(|error| match error {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(flag) => *flag,
+        serde_json::Value::Number(num) => num.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan()),
+        serde_json::Value::String(text) => !text.is_empty(),
+        _ => true,
+    });
+    (value.is_object() && !has_error).then_some(value)
 }
 
 /// 请求体是否流式。`stream: false` 时上游返回一份完整的 JSON。

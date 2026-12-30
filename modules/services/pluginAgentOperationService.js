@@ -58,6 +58,7 @@ const TOPIC_COMMANDS = new Set([
     'CheckUnreadMessages',
     'ReplyToTopic',
     'CheckTopicOwnership',
+    'InviteGuest',
 ]);
 
 function validateId(value, label = 'identifier') {
@@ -963,8 +964,9 @@ class PluginAgentOperationService {
             return this.topicDelivery(args, executionContext);
         }
         const requestId = executionContext.requestId || executionContext.vcpContext?.requestId;
-        const mutating = ['CreateTopic', 'CreateFlowlockTopic', 'ReplyToTopic'].includes(command);
-        const execute = () => command === 'ReplyToTopic' && this.topicDelivery
+        const mutating = ['CreateTopic', 'CreateFlowlockTopic', 'ReplyToTopic', 'InviteGuest'].includes(command);
+        if (command === 'InviteGuest' && !this.topicDelivery) throw new Error('未接通话题投递');
+        const execute = () => (command === 'ReplyToTopic' || command === 'InviteGuest') && this.topicDelivery
             ? this.topicDelivery(args, executionContext)
             : this.executeTopicCommand(command, args, requestId);
         return mutating
